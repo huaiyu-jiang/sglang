@@ -231,6 +231,7 @@ def _request_stage(
         uses_block_verify=lambda: False,
         is_uno=lambda: False,
     )
+    s.spec_worker_cls = None
     s._maybe_namespace_elastic_radix_cache = lambda req: None
     s._record_kv_event_lora_name = lambda req, name: None
     s.invariant_checker = NS(expect_output=lambda req: None)

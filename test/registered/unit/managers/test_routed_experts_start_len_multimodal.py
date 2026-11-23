@@ -27,6 +27,7 @@ def _scheduler():
     scheduler.validate_dllm_request.return_value = None
     scheduler._validate_bidir_prompt_cut.return_value = None
     scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
+    scheduler.spec_worker_cls = None
     scheduler._try_apply_padded_mm_input_ids.return_value = False
     scheduler._lacks_decode_peer.return_value = False
     scheduler.uocr_runtime = None
