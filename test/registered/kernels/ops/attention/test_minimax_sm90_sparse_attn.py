@@ -15,6 +15,20 @@ import math
 import pytest
 import torch
 
+from sglang.kernels.ops.attention.minimax_sparse.decode import (
+    grouped_verify_fp8_sm90 as fp8_verify_kernels,
+)
+from sglang.kernels.ops.attention.minimax_sparse.decode.flash_with_topk_idx import (
+    flash_decode_with_topk_idx,
+)
+from sglang.kernels.ops.attention.minimax_sparse.decode.grouped_verify_fp8_sm90 import (
+    grouped_verify_fp8_buffer_numels,
+    grouped_verify_fp8_score_cols,
+    grouped_verify_sparse_decode_fp8_sm90,
+)
+from sglang.kernels.ops.attention.minimax_sparse.decode.topk_sparse import (
+    flash_decode_with_gqa_share_sparse,
+)
 from sglang.kernels.ops.attention.minimax_sparse.prefill import (
     _union_tile_fp8_sm90_kernels as fp8_prefill_kernels,
 )
@@ -492,6 +506,284 @@ def test_fp8_prefill_compiles_nothing_after_precompile():
         "inreg",
         "dense",
     }
+    assert compiled() == before
+
+
+# ---------------------------------------------------------------- verify
+
+
+def _verify_case(ctx, pad_requests=0, nan_tail=False):
+    gen = torch.Generator(device="cuda").manual_seed(sum(ctx) + pad_requests)
+    lengths = [c + NUM_DRAFT for c in ctx]
+    r2t, k, v, idx_k = _pool(gen, lengths)
+    if nan_tail:
+        # unwritten tail of each request's last page
+        for b, n in enumerate(lengths):
+            end = math.ceil(n / BLOCK) * BLOCK
+            if end > n:
+                slots = r2t[b + 1, n:end].long()
+                k[slots] = v[slots] = idx_k[slots] = float("nan")
+    reqs = len(ctx) + pad_requests
+    rows = reqs * NUM_DRAFT
+    q, idx_q = _queries(gen, rows)
+    offs = torch.arange(1, NUM_DRAFT + 1, device="cuda")
+    req_lens = torch.tensor(ctx + [1] * pad_requests, device="cuda")
+    seq_lens = (req_lens[:, None] + offs[None, :]).reshape(-1)
+    req_slots = torch.tensor(
+        list(range(1, len(ctx) + 1)) + [0] * pad_requests, device="cuda"
+    )
+    slot_ids = req_slots.repeat_interleave(NUM_DRAFT)
+    tied = torch.zeros(rows, dtype=torch.bool, device="cuda")
+    for b, n in enumerate(lengths):
+        r = slice(b * NUM_DRAFT, (b + 1) * NUM_DRAFT)
+        tied[r] = _boundary_ties(
+            idx_q[r, 0], idx_k[r2t[b + 1, :n].long(), 0], seq_lens[r]
+        )
+    args = dict(
+        q=q,
+        idx_q=idx_q,
+        k_cache=k,
+        v_cache=v,
+        idx_k_cache=idx_k,
+        req_to_token=r2t,
+        seq_lens=seq_lens,
+        slot_ids=slot_ids,
+        max_seqlen=r2t.shape[1],
+    )
+    return args, tied
+
+
+def _generic_verify(args):
+    _, topk, _ = flash_decode_with_topk_idx(
+        q=args["idx_q"],
+        sink=None,
+        k_cache=args["idx_k_cache"],
+        v_cache=None,
+        req_to_token=args["req_to_token"],
+        seq_lens=args["seq_lens"],
+        max_seqlen=args["max_seqlen"],
+        slot_ids=args["slot_ids"],
+        block_size=BLOCK,
+        topk=TOPK,
+        init_blocks=0,
+        local_blocks=1,
+        score_type="max",
+        disable_index_value=True,
+        page_size=BLOCK,
+    )
+    o = flash_decode_with_gqa_share_sparse(
+        q=args["q"],
+        sink=None,
+        k_cache=args["k_cache"],
+        v_cache=args["v_cache"],
+        req_to_token=args["req_to_token"],
+        seq_lens=args["seq_lens"],
+        slot_ids=args["slot_ids"],
+        block_size=BLOCK,
+        topk_idx=topk,
+        page_size=BLOCK,
+    )
+    return o, topk
+
+
+class _VerifyBuffers:
+    """Scratch of the grouped verify for up to ``rows`` rows (the serving workspace
+    comes with the integration)."""
+
+    def __init__(self, row_width, device="cuda"):
+        self.row_width, self.device, self.bufs, self.rows = row_width, device, None, 0
+
+    def reserve(self, rows):
+        if rows > self.rows:
+            self.bufs, self.rows = self._alloc(rows), rows
+
+    def buffers(self, rows):
+        self.reserve(rows)
+        return self.bufs
+
+    def _alloc(self, rows):
+        cols = grouped_verify_fp8_score_cols(self.row_width, self.row_width)
+        sms = torch.cuda.get_device_properties(0).multi_processor_count
+        need = [
+            grouped_verify_fp8_buffer_numels(r, cols, sms)
+            for r in range(NUM_DRAFT, rows + NUM_DRAFT, NUM_DRAFT)
+        ]
+        dtypes = (
+            torch.float32,
+            torch.int32,
+            torch.bfloat16,
+            torch.float32,
+            torch.int32,
+            torch.int32,
+            torch.int64,
+        )
+        return tuple(
+            torch.empty(max(max(c), 1), dtype=t, device=self.device)
+            for c, t in zip(zip(*need), dtypes)
+        )
+
+
+def _fp8_verify(args, workspace):
+    return grouped_verify_sparse_decode_fp8_sm90(
+        **args, sm_scale=D**-0.5, buffers=workspace.buffers(args["q"].shape[0])
+    )
+
+
+@requires_sm90
+@pytest.mark.parametrize(
+    "ctx,pad_requests",
+    [
+        # union attention (>= 16 requests), long and trivial requests mixed, padding
+        (
+            [3100, 4500, 9000, 6100, 2500, 7777, 3333, 5555, 8191, 150]
+            + [1000, 2047, 33000, 700, 12000, 64],
+            4,
+        ),
+        # union attention, every request trivial (chat)
+        ([100 + 120 * i for i in range(16)], 2),
+    ],
+)
+def test_fp8_verify_matches_generic_path_and_replays_in_graph(ctx, pad_requests):
+    args, tied = _verify_case(ctx, pad_requests)
+    args = _fp8_caches(args)
+    o_generic, topk_generic = _generic_verify(args)
+    workspace = _VerifyBuffers(row_width=args["req_to_token"].shape[1], device="cuda")
+    workspace.reserve(args["q"].shape[0])
+    o, topk = _fp8_verify(args, workspace)
+    o_ref = _sparse_attention_ref(
+        args["q"],
+        args["k_cache"],
+        args["v_cache"],
+        args["req_to_token"],
+        args["slot_ids"],
+        args["seq_lens"],
+        topk_generic.reshape(-1, TOPK),
+        D**-0.5,
+    )
+    _assert_fp8_match(o, topk, topk_generic, o_ref, tied)
+
+    # Same buffers, no host sync, no value-dependent launch: replays reproduce eager.
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        _fp8_verify(args, workspace)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        o_graph, topk_graph = _fp8_verify(args, workspace)
+    graph.replay()
+    torch.testing.assert_close(o_graph, o, rtol=0, atol=0)
+    torch.testing.assert_close(topk_graph, topk, rtol=0, atol=0)
+
+
+@requires_sm90
+@pytest.mark.parametrize("ctx", [[2044, 3001] * 9])
+def test_fp8_verify_ignores_unwritten_page_tail(ctx):
+    """NaN (e4m3 0x7f) in the unwritten tail of a request's last page must not reach
+    the output."""
+    clean, _ = _verify_case(ctx)
+    dirty, _ = _verify_case(ctx, nan_tail=True)
+    clean, dirty = _fp8_caches(clean), _fp8_caches(dirty)
+    assert dirty["k_cache"].float().isnan().any()
+    workspace = _VerifyBuffers(row_width=clean["req_to_token"].shape[1], device="cuda")
+    o_clean, topk_clean = _fp8_verify(clean, workspace)
+    o_clean, topk_clean = o_clean.clone(), topk_clean.clone()
+    o_dirty, topk_dirty = _fp8_verify(dirty, workspace)
+    assert torch.isfinite(o_dirty).all()
+    torch.testing.assert_close(topk_dirty, topk_clean, rtol=0, atol=0)
+    torch.testing.assert_close(o_dirty, o_clean, rtol=0, atol=0)
+
+
+def _fp8_verify_nan_block_case(ctx, pad_requests, b=0, blk=5):
+    args, _ = _verify_case(ctx, pad_requests)
+    r2t, idx_k = args["req_to_token"], args["idx_k_cache"]
+    idx_k[r2t[b + 1, blk * BLOCK : (blk + 1) * BLOCK].long()] = float("nan")
+    tied = torch.zeros(args["q"].shape[0], dtype=torch.bool, device="cuda")
+    for i, c in enumerate(ctx):
+        r = slice(i * NUM_DRAFT, (i + 1) * NUM_DRAFT)
+        tied[r] = _boundary_ties(
+            args["idx_q"][r, 0],
+            idx_k[r2t[i + 1, : c + NUM_DRAFT].long(), 0],
+            args["seq_lens"][r],
+        )
+    return _fp8_caches(args), tied
+
+
+@requires_sm90
+@pytest.mark.parametrize(
+    "ctx,pad_requests",
+    [
+        ([13312 + 97 * i for i in range(41)] + [300, 1000, 2000], 4),  # union, 48
+    ],
+)
+def test_fp8_verify_nan_index_block_ranks_last(ctx, pad_requests):
+    args, tied = _fp8_verify_nan_block_case(ctx, pad_requests)
+    ws = _VerifyBuffers(row_width=args["req_to_token"].shape[1], device="cuda")
+    ws.reserve(args["q"].shape[0])
+    o, topk = _fp8_verify(args, ws)
+    _, topk_generic = _generic_verify(args)
+    o_ref = _sparse_attention_ref(
+        args["q"],
+        args["k_cache"],
+        args["v_cache"],
+        args["req_to_token"],
+        args["slot_ids"],
+        args["seq_lens"],
+        topk_generic.reshape(-1, TOPK),
+        D**-0.5,
+    )
+    _assert_fp8_match(o, topk, topk_generic, o_ref, tied)
+
+
+@requires_sm90
+def test_fp8_verify_compiles_nothing_after_capture_inputs():
+    # CUDA graph capture calls each batch size once on one-token rows; serving
+    # inputs (long contexts) must not compile another Triton variant.
+    ws = _VerifyBuffers(row_width=150 * BLOCK, device="cuda")
+    ws.reserve(64 * NUM_DRAFT)
+    jit = [
+        getattr(fp8_verify_kernels, n)
+        for n in dir(fp8_verify_kernels)
+        if n.endswith("_kernel")
+    ]
+
+    def compiled():
+        return sum(len(c[0]) for k in jit for c in k.device_caches.values())
+
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    pool = 64 * 150 * BLOCK
+    r2t = torch.arange(pool, dtype=torch.int32, device="cuda").view(64, -1)
+    k, v, idx_k = (
+        _to_fp8(torch.randn((pool, 1, D), generator=gen, device="cuda"))
+        for _ in range(3)
+    )
+    offs = torch.arange(1, NUM_DRAFT + 1, device="cuda")
+
+    def call(n, req_len):
+        q, idx_q = _queries(gen, n * NUM_DRAFT)
+        args = dict(
+            q=q,
+            idx_q=idx_q,
+            k_cache=k,
+            v_cache=v,
+            idx_k_cache=idx_k,
+            req_to_token=r2t,
+            seq_lens=(req_len[:, None] + offs[None, :]).reshape(-1),
+            slot_ids=torch.arange(n, device="cuda").repeat_interleave(NUM_DRAFT),
+            max_seqlen=r2t.shape[1],
+        )
+        _fp8_verify(args, ws)
+
+    sizes = (16, 33, 48, 64)
+    for n in sizes:
+        call(n, torch.ones(n, dtype=torch.int64, device="cuda"))
+    torch.cuda.synchronize()
+    before = compiled()
+    assert before > 0
+    for n in sizes:
+        for blocks in (20, 140):
+            call(n, torch.full((n,), blocks * BLOCK - NUM_DRAFT, device="cuda"))
+    torch.cuda.synchronize()
     assert compiled() == before
 
 
