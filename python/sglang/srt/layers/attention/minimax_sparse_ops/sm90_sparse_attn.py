@@ -35,7 +35,6 @@ from sglang.kernels.ops.attention.minimax_sparse.prefill.union_tile_fp8_sm90 imp
 )
 
 NUM_DRAFT = 8
-MIN_REQS = 16  # the grouped kernel serves union batches (>= 16 requests) only
 
 
 class Sm90SparseAttnGate(msgspec.Struct, frozen=True):

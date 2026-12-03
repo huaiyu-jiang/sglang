@@ -596,6 +596,10 @@ def _fp8_verify(args, workspace):
 @pytest.mark.parametrize(
     "ctx,pad_requests",
     [
+        # item attention (< 16 requests); rows straddle block / 16-block boundaries
+        ([2044, 2040, 2041, 127, 5117], 0),
+        # item attention, every request trivial (<= 16 blocks per row)
+        ([1500, 300, 2039], 1),
         # union attention (>= 16 requests), long and trivial requests mixed, padding
         (
             [3100, 4500, 9000, 6100, 2500, 7777, 3333, 5555, 8191, 150]
@@ -642,10 +646,10 @@ def test_fp8_verify_matches_generic_path_and_replays_in_graph(ctx, pad_requests)
 
 
 @requires_sm90
-@pytest.mark.parametrize("ctx", [[2044, 3001] * 9])
+@pytest.mark.parametrize("ctx", [[2044, 3001, 250, 4093], [2044, 3001] * 9])
 def test_fp8_verify_ignores_unwritten_page_tail(ctx):
     """NaN (e4m3 0x7f) in the unwritten tail of a request's last page must not reach
-    the output."""
+    the output, on the item (< 16 requests) and the union attention."""
     clean, _ = _verify_case(ctx)
     dirty, _ = _verify_case(ctx, nan_tail=True)
     clean, dirty = _fp8_caches(clean), _fp8_caches(dirty)
@@ -681,6 +685,7 @@ def _fp8_verify_nan_block_case(ctx, pad_requests, b=0, blk=5):
     "ctx,pad_requests",
     [
         ([13312 + 97 * i for i in range(41)] + [300, 1000, 2000], 4),  # union, 48
+        ([2044, 2040, 2041, 127, 5117], 0),  # item attention (< 16 requests)
     ],
 )
 def test_fp8_verify_nan_index_block_ranks_last(ctx, pad_requests):
@@ -741,7 +746,7 @@ def test_fp8_verify_compiles_nothing_after_capture_inputs():
         )
         _fp8_verify(args, ws)
 
-    sizes = (16, 33, 48, 64)
+    sizes = (1, 4, 8, 9, 16, 33, 48, 64)
     for n in sizes:
         call(n, torch.ones(n, dtype=torch.int64, device="cuda"))
     torch.cuda.synchronize()

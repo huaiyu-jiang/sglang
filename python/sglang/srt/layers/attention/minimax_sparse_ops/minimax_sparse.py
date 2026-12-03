@@ -32,9 +32,6 @@ from sglang.kernels.ops.attention.minimax_sparse.prefill.union_tile_fp8_sm90 imp
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.minimax_sparse_ops.sm90_sparse_attn import (
-    MIN_REQS as SM90_VERIFY_MIN_REQS,
-)
-from sglang.srt.layers.attention.minimax_sparse_ops.sm90_sparse_attn import (
     NUM_DRAFT as SM90_VERIFY_NUM_DRAFT,
 )
 from sglang.srt.layers.attention.minimax_sparse_ops.sm90_sparse_attn import (
@@ -176,8 +173,6 @@ def _sm90_verify_call_ok(
         and seq_lens.is_contiguous()
         and packed_queries == SM90_VERIFY_NUM_DRAFT
         and num_rows % SM90_VERIFY_NUM_DRAFT == 0
-        # the grouped kernel serves union batches (>= 16 requests) only
-        and num_rows >= SM90_VERIFY_MIN_REQS * SM90_VERIFY_NUM_DRAFT
         and cached_topk_idx is None
         and topk_out is None
         and dense_main_attn_fn is None

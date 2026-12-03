@@ -8,8 +8,7 @@ index head, head dims 128, page = sparse block = 128 tokens (a selected block is
 contiguous page), top-16 with the local block forced (init 0, local 1), max block
 score, no sinks, no index V. Caches are widened to fp16 in registers (exact), P is
 rounded to fp16 before P.V, as the generic WIDEN_F16 decode kernels do. Verified on
-H200 for 16..48 requests (plus CUDA-graph padding requests) at contexts up to 140k;
-smaller batches have no grouped path (the caller keeps the generic kernels).
+H200 for 1..48 requests (plus CUDA-graph padding requests) at contexts up to 140k.
 Precondition shared with the generic kernels: cache slots below a row's length
 hold finite values (zero-initialised pool, saturating fp8 store); slots past the
 request's longest row are masked on load.
@@ -18,16 +17,25 @@ A request is "trivial" when every draft row has <= 16 blocks: every block is
 selected and the top-k does not read its scores. Launches:
   1. Index scores, the request's 8 index-q rows sharing the MMA M dimension so each
      index-K block is read once per request (fp16 x fp16, fp32 accumulation: exact
-     on the integer grid; local block -> 1e29): ``_verify_score_flat_kernel``, one
-     resident wave over the flattened (request, block) list of non-trivial requests,
-     which also zeroes the union bitmap words of the blocks it covers.
+     on the integer grid; local block -> 1e29). Rows R = 8 * B:
+       R <= SMs / 2  ``_verify_score_kernel``, one CTA per (request, chunk); its CTAs
+                     trigger PDL at once so the top-k launches early (latency regime).
+       R >  SMs / 2  ``_verify_score_flat_kernel``, one resident wave over the
+                     flattened (request, block) list of non-trivial requests.
+     With the union attention (B >= 16) both also zero the union bitmap words of the
+     blocks they cover (non-trivial requests only).
   2. ``minimax_decode_topk`` (the generic decode path's JIT radix top-k), with
      ``early_release`` up to ``early_release_max_reqs`` requests: trivial rows skip
      the wait on the scores, selecting CTAs release the attention grid right after it.
-  3. ``_verify_union_attn_kernel``: one CTA per (request, split); the union of the
-     8 x 16 selections with an 8-bit draft-row membership mask per block (atomic-OR
-     bitmap), each union block's K / V read once for all 64 (row, head) MMA rows;
-     ``_verify_merge_rows_kernel`` merges the splits.
+  3. Attention, by batch size (graph-constant):
+       B >= 16  ``_verify_union_attn_kernel``: one CTA per (request, split); the
+                union of the 8 x 16 selections with an 8-bit draft-row membership
+                mask per block (atomic-OR bitmap), each union block's K / V read
+                once for all 64 (row, head) MMA rows; ``_verify_merge_rows_kernel``
+                merges the splits.
+       B < 16   ``_verify_attn_item_kernel``: one program per (row, top-k entry); the
+                first draft row selecting a block computes it for every row that
+                selected it; ``_verify_merge_items_kernel`` merges each row's slots.
 Attention and merge use programmatic dependent launch where the architecture
 supports it. Everything is CUDA-graph capturable: scratch lives in caller-owned
 buffers (``grouped_verify_fp8_buffer_numels``), every host choice depends on the
@@ -68,6 +76,114 @@ _CFG = {
     # above 40 it moves the chain by -4% to +5% depending on the lengths, so it stays off there.
     "early_release_max_reqs": 32,
 }
+
+
+@triton.jit
+def _verify_score_kernel(
+    idx_q_ptr,
+    idx_k_ptr,
+    r2t_ptr,
+    score_ptr,
+    row_lens_ptr,
+    row_slot_ptr,
+    bm_ptr,  # [num_reqs, ncols] int32 union bitmap of the attention kernel, zeroed here (ZERO_BM)
+    num_reqs,
+    ncols,
+    stride_q_r,
+    stride_k_s,
+    stride_r2t,
+    stride_s_r,
+    ND: tl.constexpr,
+    BM: tl.constexpr,
+    BLK: tl.constexpr,
+    D: tl.constexpr,
+    TOPK_C: tl.constexpr,
+    NCH: tl.constexpr,
+    STAGES: tl.constexpr,
+    EARLY_TRIGGER: tl.constexpr,  # small top-k grid: let the (PDL-aware) radix top-k launch while scores are computed
+    ZERO_BM: tl.constexpr,
+    ZB: tl.constexpr,
+    CMAX: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    req = pid % num_reqs
+    ch = pid // num_reqs
+    if EARLY_TRIGGER:
+        tl.extra.cuda.gdc_launch_dependents()
+    off_m = tl.arange(0, BM)
+    m_valid = off_m < ND
+    rows = req * ND + tl.minimum(off_m, ND - 1)
+    lens = tl.load(row_lens_ptr + rows).to(tl.int32)
+    sid = tl.load(row_slot_ptr + req * ND).to(
+        tl.int64
+    )  # issued with the lengths (one round trip, not two)
+    nbs = (lens + BLK - 1) // BLK
+    nb_max = tl.max(tl.where(m_valid, nbs, 0), axis=0)
+    if nb_max <= TOPK_C:
+        return  # every row's selection is trivial; the radix top-k does not read the scores
+    csz = tl.cdiv(nb_max, NCH)
+    b0 = ch * csz
+    b1 = tl.minimum(b0 + csz, nb_max)
+    if b0 >= b1:
+        return
+    if ZERO_BM:
+        # the CTAs of a non-trivial request cover its blocks 0..nb_max-1 exactly once: zero their bitmap words
+        for z0 in range(b0, b1, ZB):
+            zo = z0 + tl.arange(0, ZB)
+            tl.store(bm_ptr + req * ncols + zo, tl.zeros((ZB,), tl.int32), mask=zo < b1)
+    off_n = tl.arange(0, BLK)
+    off_d = tl.arange(0, D)
+    r2t_base = r2t_ptr + sid * stride_r2t
+    s_base = score_ptr + rows * stride_s_r
+    if csz <= 2:
+        q = tl.load(
+            idx_q_ptr + rows[:, None] * stride_q_r + off_d[None, :],
+            mask=m_valid[:, None],
+            other=0.0,
+        )
+        q = q.to(tl.float16)
+        for blk in tl.range(b0, b1, num_stages=STAGES):
+            slot0 = tl.load(r2t_base + blk * BLK).to(tl.int64)
+            k = tl.load(
+                idx_k_ptr + (slot0 + off_n)[:, None] * stride_k_s + off_d[None, :]
+            ).to(tl.float16)
+            s = tl.dot(
+                q, tl.trans(k)
+            )  # [BM, BLK] fp32 accumulation of exact fp16 products
+            s = tl.where((blk * BLK + off_n)[None, :] < lens[:, None], s, float("-inf"))
+            sc = tl.max(s, axis=1)
+            sc = tl.where(blk == nbs - 1, 1e29, sc)
+            tl.store(s_base + blk, sc, mask=m_valid & (blk < nbs))
+    else:
+        # longer chunks (long rows at C=1..8): the chunk's first-token slots are gathered up front, CMAX blocks per
+        # gather (one req_to_token round trip per CMAX blocks instead of one ahead of each index-K load); the first
+        # gather is issued before the q load, whose staging for the MMA waits on q's data
+        off_c = tl.arange(0, CMAX)
+        slot_v = tl.load(r2t_base + (b0 + off_c) * BLK, mask=b0 + off_c < b1, other=0)
+        q = tl.load(
+            idx_q_ptr + rows[:, None] * stride_q_r + off_d[None, :],
+            mask=m_valid[:, None],
+            other=0.0,
+        )
+        q = q.to(tl.float16)
+        for c0 in range(b0, b1, CMAX):
+            c1 = tl.minimum(c0 + CMAX, b1)
+            cur = slot_v
+            slot_v = tl.load(
+                r2t_base + (c1 + off_c) * BLK, mask=c1 + off_c < b1, other=0
+            )  # next gather
+            for blk in tl.range(c0, c1, num_stages=STAGES):
+                slot0 = tl.sum(tl.where(off_c == blk - c0, cur, 0), axis=0).to(tl.int64)
+                k = tl.load(
+                    idx_k_ptr + (slot0 + off_n)[:, None] * stride_k_s + off_d[None, :]
+                ).to(tl.float16)
+                s = tl.dot(q, tl.trans(k))
+                s = tl.where(
+                    (blk * BLK + off_n)[None, :] < lens[:, None], s, float("-inf")
+                )
+                sc = tl.max(s, axis=1)
+                sc = tl.where(blk == nbs - 1, 1e29, sc)
+                tl.store(s_base + blk, sc, mask=m_valid & (blk < nbs))
 
 
 @triton.jit
@@ -510,6 +626,208 @@ def _verify_merge_rows_kernel(
     )
 
 
+@triton.jit
+def _verify_attn_item_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    r2t_ptr,
+    topk_ptr,
+    row_lens_ptr,
+    row_slot_ptr,
+    op_ptr,  # [R, TOPK, H, D] partial outputs (normalised), slot = position of the block in the row's top-k list
+    lse_ptr,  # [R, TOPK, H] log2-sum-exp of each partial, -inf for empty slots
+    num_reqs,
+    stride_q_r,
+    stride_q_h,
+    stride_k_s,
+    stride_v_s,
+    stride_r2t,
+    stride_t_r,
+    qk_scale,
+    ND: tl.constexpr,
+    H: tl.constexpr,
+    TOPK_C: tl.constexpr,
+    BLK: tl.constexpr,
+    D: tl.constexpr,
+    USE_PDL: tl.constexpr,
+    SUB: tl.constexpr,
+    SUB_STAGES: tl.constexpr,
+):
+    # One program per (row, top-k entry). Entry (d, j) = block x is owned by the first draft row that selected x;
+    # the owner computes block x once for every draft row that selected it (8 rows x 8 heads = 64 MMA rows, other
+    # rows masked) and writes each such row's partial into that row's own slot (the position of x in its list).
+    # Non-owner entries exit: their slot is written by the owner. Empty (-1) entries mark their slot empty.
+    # Entry-major program order (draft row, slot) with the request minor: draft row 0's entries of every request,
+    # which own most blocks, are dispatched first instead of trailing behind other requests' mostly non-owner programs.
+    pid = tl.program_id(0)
+    req = pid % num_reqs
+    p_e = pid // num_reqs
+    d = p_e // TOPK_C
+    j = p_e % TOPK_C
+    row = req * ND + d
+    off_h = tl.arange(0, H)
+    off_m = tl.arange(0, ND * H)
+    m_draft = off_m // H
+    m_head = off_m % H
+    off_j = tl.arange(0, TOPK_C)
+    m_rows = req * ND + m_draft
+    # independent loads first (latency-bound at small batch); topk comes from the previous kernel (PDL wait)
+    sid = tl.load(row_slot_ptr + row).to(tl.int64)
+    lens_m = tl.load(row_lens_ptr + m_rows).to(tl.int32)
+    nbs_m = (lens_m + BLK - 1) // BLK
+    if tl.max(nbs_m, axis=0) <= TOPK_C:
+        # trivial request: every row's list is 0..nb-1, -1 tail (what the top-k emits), derived from the row lengths
+        # without waiting on the top-k grid
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
+        nb_d = tl.max(tl.where(m_draft == d, nbs_m, 0), axis=0)
+        x = tl.where(j < nb_d, j, -1)
+        t64 = tl.where(off_j[None, :] < nbs_m[:, None], off_j[None, :], -1)
+    else:
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
+        x = tl.load(topk_ptr + row * stride_t_r + j)
+        t64 = tl.load(topk_ptr + m_rows[:, None] * stride_t_r + off_j[None, :])
+    slot0 = tl.load(r2t_ptr + sid * stride_r2t + tl.maximum(x, 0) * BLK).to(tl.int64)
+    if x < 0:
+        tl.store(
+            lse_ptr + (row * TOPK_C + j) * H + off_h,
+            tl.full((H,), float("-inf"), tl.float32),
+        )
+        return
+    eq = t64 == x
+    mem = tl.max(eq.to(tl.int32), axis=1)
+    pos = tl.sum(tl.where(eq, off_j[None, :], 0), axis=1)
+    prev = tl.max(tl.where(m_draft < d, mem, 0), axis=0)
+    if prev != 0:
+        return
+    inrun = (m_draft >= d) & (mem != 0)
+    off_d = tl.arange(0, D)
+    kv_end = (
+        tl.max(lens_m, axis=0) - x * BLK
+    )  # past it: unwritten page tail, loaded as zeros
+    q_ptrs = (
+        q_ptr
+        + m_rows[:, None] * stride_q_r
+        + m_head[:, None] * stride_q_h
+        + off_d[None, :]
+    )
+    if SUB == BLK:
+        off_n = tl.arange(0, BLK)
+        slots = slot0 + off_n
+        # K, V and q loads are all issued before any of them is converted / staged for the MMA (each staging has a
+        # CTA barrier that waits for its data): one memory round trip instead of three
+        kv_ok = off_n < kv_end
+        k8 = tl.load(
+            k_ptr + slots[:, None] * stride_k_s + off_d[None, :],
+            mask=kv_ok[:, None],
+            other=0.0,
+        )
+        v8 = tl.load(
+            v_ptr + slots[:, None] * stride_v_s + off_d[None, :],
+            mask=kv_ok[:, None],
+            other=0.0,
+        )
+        q = tl.load(q_ptrs).to(tl.float16)
+        k = k8.to(tl.float16)
+        v = v8.to(tl.float16)
+        s = tl.dot(q, tl.trans(k)) * qk_scale
+        valid = inrun[:, None] & ((x * BLK + off_n)[None, :] < lens_m[:, None])
+        s = tl.where(valid, s, float("-inf"))
+        mx = tl.max(s, axis=1)
+        m_safe = tl.where(mx == float("-inf"), 0.0, mx)
+        p = tl.exp2(s - m_safe[:, None])
+        l = tl.sum(p, axis=1)
+        acc = tl.dot(p.to(v.dtype), v)
+    else:
+        q = tl.load(q_ptrs).to(tl.float16)
+        off_n = tl.arange(0, SUB)
+        m_safe = tl.full((ND * H,), float("-inf"), dtype=tl.float32)
+        l = tl.zeros((ND * H,), dtype=tl.float32)
+        acc = tl.zeros((ND * H, D), dtype=tl.float32)
+        for t0 in tl.range(0, BLK, SUB, num_stages=SUB_STAGES):
+            slots = slot0 + t0 + off_n
+            kv_ok = (t0 + off_n) < kv_end
+            k = tl.load(
+                k_ptr + slots[:, None] * stride_k_s + off_d[None, :],
+                mask=kv_ok[:, None],
+                other=0.0,
+            )
+            v = tl.load(
+                v_ptr + slots[:, None] * stride_v_s + off_d[None, :],
+                mask=kv_ok[:, None],
+                other=0.0,
+            )
+            k = k.to(tl.float16)
+            v = v.to(tl.float16)
+            s = tl.dot(q, tl.trans(k)) * qk_scale
+            valid = inrun[:, None] & ((x * BLK + t0 + off_n)[None, :] < lens_m[:, None])
+            s = tl.where(valid, s, float("-inf"))
+            m_new = tl.maximum(m_safe, tl.max(s, axis=1))
+            m_new = tl.where(m_new == float("-inf"), 0.0, m_new)
+            alpha = tl.exp2(m_safe - m_new)
+            p = tl.exp2(s - m_new[:, None])
+            l = l * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+            m_safe = m_new
+    inv = tl.where(l > 0, 1.0 / l, 0.0)
+    out = acc * inv[:, None]
+    dst = (m_rows * TOPK_C + pos) * H + m_head
+    tl.store(
+        op_ptr + dst[:, None] * D + off_d[None, :],
+        out.to(op_ptr.dtype.element_ty),
+        mask=inrun[:, None],
+    )
+    tl.store(lse_ptr + dst, m_safe + tl.log2(l), mask=inrun)
+
+
+@triton.jit
+def _verify_merge_items_kernel(
+    op_ptr,
+    lse_ptr,
+    o_ptr,
+    stride_o_r,
+    stride_o_h,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    TOPK_C: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    # one program per row: its [TOPK, H, D] slot partials are contiguous (32 KB bf16)
+    row = tl.program_id(0)
+    off_t = tl.arange(0, TOPK_C)
+    off_h = tl.arange(0, H)
+    off_d = tl.arange(0, D)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+    th = (row * TOPK_C + off_t[:, None]) * H + off_h[None, :]  # [TOPK, H]
+    lse = tl.load(lse_ptr + th)
+    ok = lse > float("-inf")
+    m = tl.max(lse, axis=0)  # [H]; every row has >= 1 non-empty slot
+    w = tl.where(ok, tl.exp2(lse - m[None, :]), 0.0)
+    o = tl.load(
+        op_ptr + th[:, :, None] * D + off_d[None, None, :],
+        mask=ok[:, :, None],
+        other=0.0,
+    ).to(tl.float32)
+    out = tl.sum(o * w[:, :, None], axis=0) / tl.sum(w, axis=0)[:, None]
+    tl.store(
+        o_ptr + row * stride_o_r + off_h[:, None] * stride_o_h + off_d[None, :],
+        out.to(o_ptr.dtype.element_ty),
+    )
+
+
+def _pow2floor(x: int) -> int:
+    return 1 << (max(1, x).bit_length() - 1)
+
+
+def _score_chunks(num_reqs: int) -> int:
+    # ~4096 programs (8 blocks each at 48 requests x 32k); empty chunks exit at once
+    return min(_CFG["score_cap"], _pow2floor(max(1, _CFG["score_target"] // num_reqs)))
+
+
 def _attn_splits(num_reqs: int, num_sms: int) -> int:
     # one wave of 2 resident CTAs per SM over the requests' unions (batch only)
     return max(1, min(_CFG["max_splits"], (2 * num_sms) // num_reqs))
@@ -624,6 +942,7 @@ def _scores(
     union,
     num_sms,
 ):
+    rows = idx_q.shape[0]
     ncols = score.shape[2]
     common = (
         idx_q,
@@ -640,6 +959,25 @@ def _scores(
         req_to_token.stride(0),
         score.stride(1),
     )
+    if rows <= num_sms // 2:
+        # latency regime: (request, chunk) grid; the top-k launches early (PDL)
+        nch = _score_chunks(num_reqs)
+        _verify_score_kernel[(num_reqs * nch,)](
+            *common,
+            ND=NUM_DRAFT,
+            BM=16,
+            BLK=BLOCK,
+            D=HEAD_DIM,
+            TOPK_C=TOPK,
+            NCH=nch,
+            STAGES=_CFG["score_stages"],
+            EARLY_TRIGGER=is_arch_support_pdl(),
+            ZERO_BM=union,
+            ZB=32,
+            CMAX=16,
+            num_warps=_CFG["score_warps"],
+        )
+        return
     # one resident wave over the flattened non-trivial (request, block) work
     dev = idx_q.device
     nreq_p2 = triton.next_power_of_2(num_reqs)
@@ -699,10 +1037,6 @@ def grouped_verify_sparse_decode_fp8_sm90(
     if rows == 0:
         return o, topk_idx
     union = num_reqs >= _CFG["union_min_reqs"]
-    if not union:
-        raise ValueError(
-            f"{num_reqs} requests: the grouped verify serves >= {_CFG['union_min_reqs']}"
-        )
     _scores(
         idx_q,
         idx_k_cache,
@@ -727,6 +1061,55 @@ def grouped_verify_sparse_decode_fp8_sm90(
     use_pdl = is_arch_support_pdl()
     pdl_launch = {"launch_pdl": True} if use_pdl else {}
     qk_scale = sm_scale * LOG2E
+    if not union:
+        # small batches: one program per (row, top-k entry), latency-bound regime
+        op = op_buf[: need[2]].view(rows, TOPK, NUM_Q_HEADS, HEAD_DIM)
+        lse = lse_buf[: need[3]].view(rows, TOPK, NUM_Q_HEADS)
+        sub, sub_stages = (BLOCK, 1) if num_reqs < 8 else (32, 2)
+        _verify_attn_item_kernel[(rows * TOPK,)](
+            q,
+            k_cache,
+            v_cache,
+            req_to_token,
+            tk,
+            seq_lens,
+            slot_ids,
+            op,
+            lse,
+            num_reqs,
+            q.stride(0),
+            q.stride(1),
+            k_cache.stride(0),
+            v_cache.stride(0),
+            req_to_token.stride(0),
+            tk.stride(0),
+            qk_scale,
+            ND=NUM_DRAFT,
+            H=NUM_Q_HEADS,
+            TOPK_C=TOPK,
+            BLK=BLOCK,
+            D=HEAD_DIM,
+            USE_PDL=use_pdl,
+            SUB=sub,
+            SUB_STAGES=sub_stages,
+            num_warps=4,
+            num_stages=1,
+            **pdl_launch,
+        )
+        _verify_merge_items_kernel[(rows,)](
+            op,
+            lse,
+            o,
+            o.stride(0),
+            o.stride(1),
+            H=NUM_Q_HEADS,
+            D=HEAD_DIM,
+            TOPK_C=TOPK,
+            USE_PDL=use_pdl,
+            num_warps=4,
+            **pdl_launch,
+        )
+        return o, topk_idx
     ns = _attn_splits(num_reqs, num_sms)
     grid = num_reqs * ns
     m_rows = NUM_DRAFT * NUM_Q_HEADS
