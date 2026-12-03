@@ -22,8 +22,6 @@ from sglang.kernels.ops.attention.minimax_sparse.decode.flash_with_topk_idx impo
     flash_decode_with_topk_idx,
 )
 from sglang.kernels.ops.attention.minimax_sparse.decode.grouped_verify_fp8_sm90 import (
-    grouped_verify_fp8_buffer_numels,
-    grouped_verify_fp8_score_cols,
     grouped_verify_sparse_decode_fp8_sm90,
 )
 from sglang.kernels.ops.attention.minimax_sparse.decode.topk_sparse import (
@@ -37,10 +35,12 @@ from sglang.kernels.ops.attention.minimax_sparse.prefill.union_tile_fp8_sm90 imp
     union_tile_fp8_plan,
 )
 from sglang.srt.layers.attention.minimax_sparse_ops.minimax_sparse import (
+    minimax_sparse_decode,
     minimax_sparse_prefill,
 )
 from sglang.srt.layers.attention.minimax_sparse_ops.sm90_sparse_attn import (
     Sm90Fp8PrefillWorkspace,
+    Sm90VerifyWorkspace,
     resolve_sm90_sparse_attn,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -586,43 +586,6 @@ def _generic_verify(args):
     return o, topk
 
 
-class _VerifyBuffers:
-    """Scratch of the grouped verify for up to ``rows`` rows (the serving workspace
-    comes with the integration)."""
-
-    def __init__(self, row_width, device="cuda"):
-        self.row_width, self.device, self.bufs, self.rows = row_width, device, None, 0
-
-    def reserve(self, rows):
-        if rows > self.rows:
-            self.bufs, self.rows = self._alloc(rows), rows
-
-    def buffers(self, rows):
-        self.reserve(rows)
-        return self.bufs
-
-    def _alloc(self, rows):
-        cols = grouped_verify_fp8_score_cols(self.row_width, self.row_width)
-        sms = torch.cuda.get_device_properties(0).multi_processor_count
-        need = [
-            grouped_verify_fp8_buffer_numels(r, cols, sms)
-            for r in range(NUM_DRAFT, rows + NUM_DRAFT, NUM_DRAFT)
-        ]
-        dtypes = (
-            torch.float32,
-            torch.int32,
-            torch.bfloat16,
-            torch.float32,
-            torch.int32,
-            torch.int32,
-            torch.int64,
-        )
-        return tuple(
-            torch.empty(max(max(c), 1), dtype=t, device=self.device)
-            for c, t in zip(zip(*need), dtypes)
-        )
-
-
 def _fp8_verify(args, workspace):
     return grouped_verify_sparse_decode_fp8_sm90(
         **args, sm_scale=D**-0.5, buffers=workspace.buffers(args["q"].shape[0])
@@ -647,7 +610,9 @@ def test_fp8_verify_matches_generic_path_and_replays_in_graph(ctx, pad_requests)
     args, tied = _verify_case(ctx, pad_requests)
     args = _fp8_caches(args)
     o_generic, topk_generic = _generic_verify(args)
-    workspace = _VerifyBuffers(row_width=args["req_to_token"].shape[1], device="cuda")
+    workspace = Sm90VerifyWorkspace(
+        row_width=args["req_to_token"].shape[1], device="cuda"
+    )
     workspace.reserve(args["q"].shape[0])
     o, topk = _fp8_verify(args, workspace)
     o_ref = _sparse_attention_ref(
@@ -685,7 +650,9 @@ def test_fp8_verify_ignores_unwritten_page_tail(ctx):
     dirty, _ = _verify_case(ctx, nan_tail=True)
     clean, dirty = _fp8_caches(clean), _fp8_caches(dirty)
     assert dirty["k_cache"].float().isnan().any()
-    workspace = _VerifyBuffers(row_width=clean["req_to_token"].shape[1], device="cuda")
+    workspace = Sm90VerifyWorkspace(
+        row_width=clean["req_to_token"].shape[1], device="cuda"
+    )
     o_clean, topk_clean = _fp8_verify(clean, workspace)
     o_clean, topk_clean = o_clean.clone(), topk_clean.clone()
     o_dirty, topk_dirty = _fp8_verify(dirty, workspace)
@@ -718,7 +685,7 @@ def _fp8_verify_nan_block_case(ctx, pad_requests, b=0, blk=5):
 )
 def test_fp8_verify_nan_index_block_ranks_last(ctx, pad_requests):
     args, tied = _fp8_verify_nan_block_case(ctx, pad_requests)
-    ws = _VerifyBuffers(row_width=args["req_to_token"].shape[1], device="cuda")
+    ws = Sm90VerifyWorkspace(row_width=args["req_to_token"].shape[1], device="cuda")
     ws.reserve(args["q"].shape[0])
     o, topk = _fp8_verify(args, ws)
     _, topk_generic = _generic_verify(args)
@@ -739,7 +706,7 @@ def test_fp8_verify_nan_index_block_ranks_last(ctx, pad_requests):
 def test_fp8_verify_compiles_nothing_after_capture_inputs():
     # CUDA graph capture calls each batch size once on one-token rows; serving
     # inputs (long contexts) must not compile another Triton variant.
-    ws = _VerifyBuffers(row_width=150 * BLOCK, device="cuda")
+    ws = Sm90VerifyWorkspace(row_width=150 * BLOCK, device="cuda")
     ws.reserve(64 * NUM_DRAFT)
     jit = [
         getattr(fp8_verify_kernels, n)
@@ -787,11 +754,47 @@ def test_fp8_verify_compiles_nothing_after_capture_inputs():
     assert compiled() == before
 
 
+@requires_sm90
+def test_plain_decode_falls_back_to_generic_path():
+    """Rows that are not grouped draft rows (plain decode) must keep the generic path."""
+    args, _ = _verify_case([3000, 5000])
+    args = _fp8_caches(args)
+    common = dict(
+        q=args["q"],
+        sink=None,
+        k_cache=args["k_cache"],
+        v_cache=args["v_cache"],
+        idx_q=args["idx_q"],
+        idx_sink=None,
+        idx_k_cache=args["idx_k_cache"],
+        idx_v_cache=None,
+        req_to_token=args["req_to_token"],
+        slot_ids=args["slot_ids"],
+        seq_lens=args["seq_lens"],
+        max_seqlen=args["max_seqlen"],
+        block_size_q=1,
+        block_size_k=BLOCK,
+        topk=TOPK,
+        init_blocks=0,
+        local_blocks=1,
+        disable_index_value=True,
+        page_size=BLOCK,
+        packed_queries=1,
+    )
+    workspace = Sm90VerifyWorkspace(
+        row_width=args["req_to_token"].shape[1], device="cuda"
+    )
+    _, o_generic = minimax_sparse_decode(**common)
+    _, o_gated = minimax_sparse_decode(**common, sm90_verify_workspace=workspace)
+    torch.testing.assert_close(o_gated, o_generic, rtol=0, atol=0)
+
+
 # ---------------------------------------------------------------- config gate
 
 
 _TP8_FP8 = dict(
     enable_prefill=True,
+    enable_verify=True,
     is_hip=False,
     device_capability=(9, 0),
     model_dtype=torch.bfloat16,
@@ -814,29 +817,38 @@ _TP8_FP8 = dict(
     all_sparse_layers_disable_value=True,
     hisparse=False,
     use_msa=False,
+    msa_decode=False,
+    dense_sparse_decode=False,
+    indexer_cp=False,
+    linear_verify=True,
+    num_draft_tokens=8,
+    two_batch_overlap=False,
 )
 
 
 @pytest.mark.parametrize(
-    "override,prefill",
+    "override,prefill,verify",
     [
-        ({}, True),
+        ({}, True, True),
         # bf16 caches keep the generic path
-        ({"kv_dtype": torch.bfloat16, "index_k_dtype": torch.bfloat16}, False),
-        ({"index_k_dtype": torch.bfloat16}, False),  # bf16 index K, fp8 KV
-        ({"kv_dtype": torch.float16, "index_k_dtype": torch.float16}, False),
-        ({"is_hip": True}, False),  # gfx90a reports capability (9, 0)
-        ({"device_capability": (10, 0)}, False),
-        ({"num_q_heads": 16}, False),  # TP4
-        ({"hisparse": True}, False),
-        ({"all_sparse_layers_disable_value": False}, False),
-        ({"use_msa": True}, False),
+        ({"kv_dtype": torch.bfloat16, "index_k_dtype": torch.bfloat16}, False, False),
+        ({"index_k_dtype": torch.bfloat16}, False, False),  # bf16 index K, fp8 KV
+        ({"kv_dtype": torch.float16, "index_k_dtype": torch.float16}, False, False),
+        ({"is_hip": True}, False, False),  # gfx90a reports capability (9, 0)
+        ({"device_capability": (10, 0)}, False, False),
+        ({"num_q_heads": 16}, False, False),  # TP4
+        ({"hisparse": True}, False, False),
+        ({"all_sparse_layers_disable_value": False}, False, False),
+        ({"use_msa": True}, False, True),
+        ({"num_draft_tokens": 4}, True, False),
+        ({"indexer_cp": True}, True, False),
+        ({"two_batch_overlap": True}, True, False),
     ],
 )
-def test_gate_admits_only_the_verified_config(override, prefill):
+def test_gate_admits_only_the_verified_config(override, prefill, verify):
     gate = resolve_sm90_sparse_attn(**{**_TP8_FP8, **override})
-    assert gate.prefill == prefill
-    assert bool(gate.prefill_reason) != prefill
+    assert (gate.prefill, gate.verify) == (prefill, verify)
+    assert bool(gate.prefill_reason) != prefill and bool(gate.verify_reason) != verify
 
 
 if __name__ == "__main__":
