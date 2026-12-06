@@ -123,6 +123,41 @@ SGL_DEVICE void exact_select_threshold(
   __syncthreads();
 }
 
+// Finds the bin b of a complete 256-bin histogram with above(b) <= k < above(b) + hist[b],
+// where above(b) counts the entries in bins above b; publishes b and above(b).
+// Expects a barrier between the last histogram update and the call; the caller may
+// reuse `hist` once this returns.
+SGL_DEVICE void
+find_threshold_bin(const int* __restrict__ hist, int k, int* __restrict__ s_warp_total, int& s_bin, int& s_above) {
+  const int tx = threadIdx.x;
+  const int lane = tx & 31;
+  int h = 0;
+  int suffix = 0;  // sum of hist over this warp's lanes >= lane
+  if (tx < 256) {
+    h = hist[tx];
+    suffix = h;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      const int v = __shfl_down_sync(0xffffffffu, suffix, offset);
+      if (lane + offset < 32) suffix += v;
+    }
+    if (lane == 0) s_warp_total[tx >> 5] = suffix;
+  }
+  __syncthreads();
+  if (tx < 256) {
+#pragma unroll
+    for (int w = 1; w < 8; ++w) {
+      if (w > (tx >> 5)) suffix += s_warp_total[w];
+    }
+    const int above = suffix - h;
+    if (above <= k && k < suffix) {
+      s_bin = tx;
+      s_above = above;
+    }
+  }
+  __syncthreads();
+}
+
 // Radix-select threshold of a row longer than kTopK (checked by the caller).
 template <int kTopK>
 SGL_DEVICE void radix_select_threshold(
@@ -137,11 +172,14 @@ SGL_DEVICE void radix_select_threshold(
   constexpr auto RADIX = 256;
   constexpr auto SMEM_INPUT_SIZE = kSmemBytes / (2 * sizeof(int));
 
-  alignas(128) __shared__ int s_histogram_buf[2][RADIX + 128];
-  alignas(128) __shared__ int s_threshold_bin_id;
-  alignas(128) __shared__ int s_num_input[2];
+  // Double-buffered: each counting pass fills one histogram and clears the one just scanned.
+  // exact_select_threshold reuses both as histogram and scratch and needs RADIX + 1 entries.
+  alignas(128) __shared__ int s_hist[2][RADIX + 8];
+  alignas(16) __shared__ int s_warp_total[8];
+  __shared__ int s_bin;
+  __shared__ int s_above;
+  __shared__ int s_num_input[2];
 
-  auto& s_histogram = s_histogram_buf[0];
   // allocate for two rounds
   extern __shared__ int s_input_idx[][SMEM_INPUT_SIZE];
 
@@ -156,41 +194,22 @@ SGL_DEVICE void radix_select_threshold(
   }
 
   // stage 1: 8bit coarse histogram
-  if (tx < RADIX + 1) s_histogram[tx] = 0;
+  if (tx < RADIX) {
+    s_hist[0][tx] = 0;
+    s_hist[1][tx] = 0;
+  }
+  if (tx == 0) s_num_input[0] = 0;
   __syncthreads();
 
   for (int idx = tx; idx < length; idx += BLOCK_SIZE) {
     const auto bin = convert_to_uint8(input[idx + row_start]);
-    ::atomicAdd(&s_histogram[bin], 1);
+    ::atomicAdd(&s_hist[0][bin], 1);
   }
   __syncthreads();
 
-  const auto run_cumsum = [&] {
-#pragma unroll 8
-    for (int i = 0; i < 8; ++i) {
-      static_assert(1 << 8 == RADIX);
-      if (tx < RADIX) {
-        const auto j = 1 << i;
-        const auto k = i & 1;
-        auto value = s_histogram_buf[k][tx];
-        if (tx < RADIX - j) {
-          value += s_histogram_buf[k][tx + j];
-        }
-        s_histogram_buf[k ^ 1][tx] = value;
-      }
-      __syncthreads();
-    }
-  };
-
-  run_cumsum();
-  if (tx < RADIX && s_histogram[tx] > topk && s_histogram[tx + 1] <= topk) {
-    s_threshold_bin_id = tx;
-    s_num_input[0] = 0;
-  }
-  __syncthreads();
-
-  const auto coarse_bin = s_threshold_bin_id;
-  topk -= s_histogram[coarse_bin + 1];
+  find_threshold_bin(s_hist[0], topk, s_warp_total, s_bin, s_above);
+  const auto coarse_bin = s_bin;
+  topk -= s_above;
 
   if (topk == 0) {
     // The bins above coarse_bin hold exactly kTopK entries.
@@ -203,12 +222,8 @@ SGL_DEVICE void radix_select_threshold(
     __syncthreads();
     return;
   }
-  __syncthreads();
-  if (tx < RADIX + 1) {
-    s_histogram[tx] = 0;
-  }
-  __syncthreads();
 
+  if (tx < RADIX) s_hist[0][tx] = 0;
   for (int idx = tx; idx < length; idx += BLOCK_SIZE) {
     const auto raw_input = input[idx + row_start];
     const auto bin = static_cast<int>(convert_to_uint8(raw_input));
@@ -221,7 +236,7 @@ SGL_DEVICE void radix_select_threshold(
         s_input_idx[0][pos] = idx;
         const auto bin = convert_to_uint32(raw_input);
         const auto sub_bin = (bin >> 24) & 0xFF;
-        ::atomicAdd(&s_histogram[sub_bin], 1);
+        ::atomicAdd(&s_hist[1][sub_bin], 1);
       }
     }
   }
@@ -233,25 +248,21 @@ SGL_DEVICE void radix_select_threshold(
   for (int round = 0; round < 4; ++round) {
     const auto r_idx = round % 2;
     const auto offset = 24 - round * 8;
+    int* hist = s_hist[r_idx ^ 1];
+    int* next_hist = s_hist[r_idx];
 
     // A threshold bin that overflowed the candidate buffer has dropped candidates, which
     // would lose true top-k entries and depend on atomic order; redo the row exactly.
     const auto num_input = s_num_input[r_idx];
     if (num_input > int(SMEM_INPUT_SIZE)) {
-      exact_select_threshold<kTopK>(
-          input, row_start, length, s_histogram_buf[0], s_histogram_buf[1], s_threshold_bin_id, thr);
+      exact_select_threshold<kTopK>(input, row_start, length, s_hist[0], s_hist[1], s_bin, thr);
       return;
     }
+    if (tx == 0) s_num_input[r_idx ^ 1] = 0;
 
-    run_cumsum();
-    if (tx < RADIX && s_histogram[tx] > topk && s_histogram[tx + 1] <= topk) {
-      s_threshold_bin_id = tx;
-      s_num_input[r_idx ^ 1] = 0;
-    }
-    __syncthreads();
-
-    const auto threshold_bin = s_threshold_bin_id;
-    topk -= s_histogram[threshold_bin + 1];
+    find_threshold_bin(hist, topk, s_warp_total, s_bin, s_above);
+    const auto threshold_bin = s_bin;
+    topk -= s_above;
     prefix |= static_cast<uint32_t>(threshold_bin) << offset;
 
     if (topk == 0 || round == 3) {
@@ -273,11 +284,7 @@ SGL_DEVICE void radix_select_threshold(
       __syncthreads();
       return;
     }
-    __syncthreads();
-    if (tx < RADIX + 1) {
-      s_histogram[tx] = 0;
-    }
-    __syncthreads();
+    if (tx < RADIX) hist[tx] = 0;
     for (int i = tx; i < num_input; i += BLOCK_SIZE) {
       const auto idx = s_input_idx[r_idx][i];
       const auto raw_input = input[idx + row_start];
@@ -291,7 +298,7 @@ SGL_DEVICE void radix_select_threshold(
           s_input_idx[r_idx ^ 1][pos] = idx;
           const auto bin = convert_to_uint32(raw_input);
           const auto sub_bin = (bin >> (offset - 8)) & 0xFF;
-          ::atomicAdd(&s_histogram[sub_bin], 1);
+          ::atomicAdd(&next_hist[sub_bin], 1);
         }
       }
     }
@@ -300,6 +307,8 @@ SGL_DEVICE void radix_select_threshold(
 }
 
 // Exclusive block scan of `value` over threads; `total` gets the block sum.
+// kReuse adds the trailing barrier that lets the caller scan again.
+template <bool kReuse>
 SGL_DEVICE int block_exclusive_sum(int value, int* __restrict__ s_warp_sums, int& total) {
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
@@ -321,7 +330,7 @@ SGL_DEVICE int block_exclusive_sum(int value, int* __restrict__ s_warp_sums, int
   }
   const int warp_exclusive = __shfl_sync(0xffffffffu, warp_inclusive - warp_sum, warp);
   total = __shfl_sync(0xffffffffu, warp_inclusive, 31);
-  __syncthreads();
+  if constexpr (kReuse) __syncthreads();
   return inclusive - value + warp_exclusive;
 }
 
@@ -365,40 +374,57 @@ SGL_DEVICE void write_selected(
     const Threshold thr) {
   __shared__ int s_warp_sums[kNumWarps];
   if (thr.marked) {
-    // Scan one 32-entry bitmap word per thread. The radix candidate buffers are free
-    // by now and hold the per-word prefixes.
-    extern __shared__ int s_word_before[];
+    const int lane = threadIdx.x & 31;
+    if (length <= 2 * int(kThreadsPerBlock)) {
+      // Short rows (<= 64 words) select densely: every warp scans all words itself,
+      // two per lane, so no block barrier is needed; then thread t writes entries t, t + 1024.
+      const int num_words = (length + 31) / 32;
+      const int w0 = 2 * lane;
+      const uint32_t sel0 = w0 < num_words ? s_selected_bits[w0] : 0;
+      const uint32_t tie0 = w0 < num_words ? s_tie_bits[w0] : 0;
+      const uint32_t sel1 = w0 + 1 < num_words ? s_selected_bits[w0 + 1] : 0;
+      const uint32_t tie1 = w0 + 1 < num_words ? s_tie_bits[w0 + 1] : 0;
+      const int c0 = (__popc(sel0) << 16) | __popc(tie0);
+      const int pair = c0 + ((__popc(sel1) << 16) | __popc(tie1));
+      int inclusive = pair;
+#pragma unroll
+      for (int offset = 1; offset < 32; offset <<= 1) {
+        const int v = __shfl_up_sync(0xffffffffu, inclusive, offset);
+        if (lane >= offset) inclusive += v;
+      }
+      const int before0 = inclusive - pair;  // words before w0
+      const int before1 = before0 + c0;      // words before w0 + 1
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const int idx = threadIdx.x + half * kThreadsPerBlock;
+        const int w = idx >> 5;  // the same for the whole warp
+        const int src = w >> 1;
+        const int before = __shfl_sync(0xffffffffu, (w & 1) ? before1 : before0, src);
+        const uint32_t w_sel = __shfl_sync(0xffffffffu, (w & 1) ? sel1 : sel0, src);
+        const uint32_t w_tie = __shfl_sync(0xffffffffu, (w & 1) ? tie1 : tie0, src);
+        const uint32_t bit = 1u << (idx & 31);
+        if (idx >= length || !((w_sel | w_tie) & bit)) continue;
+        const int s_rank = (before >> 16) + __popc(w_sel & (bit - 1));
+        const int t_rank = (before & 0xFFFF) + __popc(w_tie & (bit - 1));
+        int pos = kTopK;
+        if (w_sel & bit) {
+          pos = s_rank + min(t_rank, thr.remain);
+        } else if (t_rank < thr.remain) {
+          pos = s_rank + t_rank;
+        }
+        if (pos < kTopK) indice[pos] = idx;
+      }
+      return;
+    }
+    // Long rows select sparsely: scan one 32-entry bitmap word per thread, then each
+    // thread walks the set bits of its own word.
     const int word = threadIdx.x;
     const bool live = word < (length + 31) / 32;
     const uint32_t sel = live ? s_selected_bits[word] : 0;
     const uint32_t tie = live ? s_tie_bits[word] : 0;
     int total;
-    const int word_before = block_exclusive_sum((__popc(sel) << 16) | __popc(tie), s_warp_sums, total);
-    if (length > 2 * int(kThreadsPerBlock)) {
-      // Long rows select sparsely: each thread walks the set bits of its own word.
-      write_word<kTopK>(indice, word * 32, sel, tie, word_before >> 16, word_before & 0xFFFF, thr.remain);
-      return;
-    }
-    // Short rows select densely: spread the writes over all threads.
-    s_word_before[word] = word_before;
-    __syncthreads();
-    for (int idx = threadIdx.x; idx < length; idx += kThreadsPerBlock) {
-      const int w = idx >> 5;
-      const uint32_t bit = 1u << (idx & 31);
-      const uint32_t w_sel = s_selected_bits[w];
-      const uint32_t w_tie = s_tie_bits[w];
-      if (!((w_sel | w_tie) & bit)) continue;
-      const int before = s_word_before[w];
-      const int s_rank = (before >> 16) + __popc(w_sel & (bit - 1));
-      const int t_rank = (before & 0xFFFF) + __popc(w_tie & (bit - 1));
-      int pos = kTopK;
-      if (w_sel & bit) {
-        pos = s_rank + min(t_rank, thr.remain);
-      } else if (t_rank < thr.remain) {
-        pos = s_rank + t_rank;
-      }
-      if (pos < kTopK) indice[pos] = idx;
-    }
+    const int word_before = block_exclusive_sum<false>((__popc(sel) << 16) | __popc(tie), s_warp_sums, total);
+    write_word<kTopK>(indice, word * 32, sel, tie, word_before >> 16, word_before & 0xFFFF, thr.remain);
     return;
   }
   // Reread the scores: 32 consecutive entries per thread, one tile of 32K entries per scan.
@@ -423,7 +449,7 @@ SGL_DEVICE void write_selected(
       }
     }
     int total;
-    const int before = block_exclusive_sum((__popc(sel) << 16) | __popc(tie), s_warp_sums, total);
+    const int before = block_exclusive_sum<true>((__popc(sel) << 16) | __popc(tie), s_warp_sums, total);
     write_word<kTopK>(
         indice,
         base,
