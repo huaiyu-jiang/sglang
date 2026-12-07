@@ -1646,7 +1646,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         ):
             return None
         gate = resolve_qsa_sm90_prefill(
-            enable=envs.SGLANG_OPT_USE_QSA_SM90_TILE_UNION_PREFILL.get(),
             is_hip=is_hip(),
             device_capability=torch.cuda.get_device_capability(),
             kv_dtype=storage.dtype,

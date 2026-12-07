@@ -27,15 +27,8 @@ from sglang.kernels.ops.attention.qsa_prefill.tile_union_sm90 import (
     tile_union_scratch,
     tile_union_sm90_precompile,
 )
-from sglang.srt.layers.attention.qsa import prefill_branch_stats as stats
 
 logger = logging.getLogger(__name__)
-
-_BRANCH = {
-    "cute": "cute_union",
-    "triton": "triton_union",
-    "triton_split": "triton_split",
-}
 
 
 class QsaSm90PrefillGate(msgspec.Struct, frozen=True):
@@ -46,7 +39,6 @@ class QsaSm90PrefillGate(msgspec.Struct, frozen=True):
 
 def resolve_qsa_sm90_prefill(
     *,
-    enable: bool,
     is_hip: bool,
     device_capability: Tuple[Optional[int], Optional[int]],
     kv_dtype: Optional[torch.dtype],
@@ -59,7 +51,6 @@ def resolve_qsa_sm90_prefill(
     two_batch_overlap: bool,
 ) -> QsaSm90PrefillGate:
     conditions = [
-        ("enabled", enable),
         # gfx90a also reports capability (9, 0)
         ("cuda_sm90", not is_hip and tuple(device_capability) == (9, 0)),
         ("kv_cache_bf16", kv_dtype == torch.bfloat16 and not kv_quantized),
@@ -138,11 +129,6 @@ class QsaSm90Prefill:
                 plan=plan,
                 cu_q=torch.tensor(cu, dtype=torch.int64, device=dev),
                 kv_lens=torch.tensor(seq_lens, dtype=torch.int32, device=dev),
-                shape=dict(
-                    num_tokens=cu[-1],
-                    num_requests=len(extend_lens),
-                    max_seqlen_k=max(seq_lens, default=0),
-                ),
             )
             self._batch_key = key
         return self._batch
@@ -184,31 +170,18 @@ class QsaSm90Prefill:
             if bad:
                 plan = TileUnionPlan(fallback=bad)
         if plan.fallback:
-            if stats.ENABLED:
-                stats.count(f"fallback.{plan.fallback}", **fb.shape)
-                stats.maybe_dump()
             return None
-        out = qsa_tile_union_prefill_sm90(
+        return qsa_tile_union_prefill_sm90(
             plan=plan, q=q, k=k, v=v, indices=indices, cu_seqlens_q=fb.cu_q, cu_seqlens_k=fb.cu_q,
             kv_lens=fb.kv_lens, scale=scale, scratch=self.scratch, req_to_token=r2t,
             req_pool_indices=req,
         )  # fmt: skip
-        if stats.ENABLED:
-            branch = "direct" if plan.direct else _BRANCH[plan.attn]
-            stats.count(f"{branch}.{'slots' if plan.slots else 'packed'}", **fb.shape)
-            if not plan.direct:
-                stats.count_per_row(
-                    branch, counter=self.scratch.counter, n_tiles=plan.n_tiles
-                )
-            stats.maybe_dump()
-        return out
 
 
 class _ForwardBatchPlan(msgspec.Struct, frozen=True):
     plan: TileUnionPlan
     cu_q: torch.Tensor  # int64 [B + 1]
     kv_lens: torch.Tensor  # int32 [B]
-    shape: dict
 
 
 _INSTANCES: dict = {}

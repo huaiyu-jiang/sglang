@@ -1,5 +1,5 @@
 """QSA backend wiring of the SM90 tile-union prefill: the gate admits only the verified
-configuration, the backend runs Qwen4 extends through the kernel when it is on, and a
+configuration, the backend runs Qwen4 extends through the kernel when it admits them, and a
 call outside the kernel's contract keeps the Triton prefill."""
 
 from types import SimpleNamespace
@@ -7,7 +7,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as backend_module
 from sglang.srt.layers.attention.qsa import sm90_prefill
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
@@ -49,7 +48,7 @@ def _run(prefill, b):
 
 
 _VERIFIED = dict(
-    enable=True, is_hip=False, device_capability=(9, 0), kv_dtype=torch.bfloat16, kv_quantized=False,
+    is_hip=False, device_capability=(9, 0), kv_dtype=torch.bfloat16, kv_quantized=False,
     kv_head_num=2, kv_head_dim=256, compress_ratio=4, block_topk=512, kv_sharded=False, two_batch_overlap=False,
 )  # fmt: skip
 
@@ -58,7 +57,6 @@ _VERIFIED = dict(
     "change, reason",
     [
         ({}, ""),
-        ({"enable": False}, "enabled"),
         ({"is_hip": True}, "cuda_sm90"),
         ({"device_capability": (10, 0)}, "cuda_sm90"),
         ({"kv_dtype": torch.float8_e4m3fn}, "kv_cache_bf16"),
@@ -112,15 +110,16 @@ def _fake_backend(monkeypatch, prefill):
 
 @requires_sm90
 def test_backend_runs_qwen4_extends_through_the_tile_union(monkeypatch, prefill):
-    """The backend takes the tile-union path for both extend kinds when the env switch is on."""
+    """The backend takes the tile-union path for both extend kinds once the gate admits it."""
     backend = _fake_backend(monkeypatch, prefill)
-    with envs.SGLANG_OPT_USE_QSA_SM90_TILE_UNION_PREFILL.override(False):
-        backend.req_to_token_pool = ReqToTokenPool.__new__(ReqToTokenPool)
-        backend.req_to_token_pool.size = 8
-        backend.req_to_token_pool.req_to_token = torch.zeros(
-            (8, 65536), dtype=torch.int32, device="cuda"
-        )
-        assert backend._init_sm90_prefill() is None
+    backend.req_to_token_pool = ReqToTokenPool.__new__(ReqToTokenPool)
+    backend.req_to_token_pool.size = 8
+    backend.req_to_token_pool.req_to_token = torch.zeros(
+        (8, 65536), dtype=torch.int32, device="cuda"
+    )
+    backend.compress_ratio = 8
+    assert backend._init_sm90_prefill() is None
+    backend.compress_ratio = 4
     backend._sm90_prefill = backend._init_sm90_prefill()
     assert backend._sm90_prefill is prefill
 
