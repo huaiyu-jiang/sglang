@@ -10,6 +10,7 @@ from typing import Optional, Tuple
 
 import msgspec
 import torch
+import torch.nn.functional as F
 
 from sglang.kernels.ops.attention.qsa_prefill.tile_union_sm90 import (
     TileUnionPlan,
@@ -108,23 +109,23 @@ class QsaSm90Prefill:
         *,
         extend_lens: list[int],
         seq_lens: list[int],
+        extend_lens_dev: torch.Tensor,
+        seq_lens_dev: torch.Tensor,
         kv_rows: int,
         r2t_width: Optional[int],
     ) -> _ForwardBatchPlan:
         key = (tuple(extend_lens), tuple(seq_lens), kv_rows, r2t_width)
         if key != self._batch_key:
-            cu = [0]
-            for n in extend_lens:
-                cu.append(cu[-1] + n)
-            dev = self.scratch.bitmap.device
+            B = len(extend_lens)
             plan = tile_union_batch_plan(
-                q_lens=extend_lens, kv_lens_cpu=seq_lens, num_tokens=cu[-1], kv_rows=kv_rows,
-                r2t_width=r2t_width, scratch=self.scratch, cute_ready=self.cute_ready,
+                q_lens=extend_lens, kv_lens_cpu=seq_lens, num_tokens=sum(extend_lens),
+                kv_rows=kv_rows, r2t_width=r2t_width, scratch=self.scratch,
+                cute_ready=self.cute_ready,
             )  # fmt: skip
             self._batch = _ForwardBatchPlan(
                 plan=plan,
-                cu_q=torch.tensor(cu, dtype=torch.int64, device=dev),
-                kv_lens=torch.tensor(seq_lens, dtype=torch.int32, device=dev),
+                cu_q=F.pad(extend_lens_dev[:B].cumsum(0, dtype=torch.int64), (1, 0)),
+                kv_lens=seq_lens_dev[:B].to(torch.int32),
             )
             self._batch_key = key
         return self._batch
@@ -140,6 +141,8 @@ class QsaSm90Prefill:
         indices: torch.Tensor,
         extend_lens: list[int],
         seq_lens: list[int],
+        extend_lens_dev: torch.Tensor,
+        seq_lens_dev: torch.Tensor,
         scale: float,
         req_to_token: torch.Tensor,
         req_pool_indices: torch.Tensor,
@@ -152,7 +155,8 @@ class QsaSm90Prefill:
             k, v, r2t = k_cache, v_cache, req_to_token
             req = req_pool_indices.to(torch.int64)
         fb = self._batch_plan(
-            extend_lens=extend_lens, seq_lens=seq_lens, kv_rows=k.shape[0],
+            extend_lens=extend_lens, seq_lens=seq_lens, extend_lens_dev=extend_lens_dev,
+            seq_lens_dev=seq_lens_dev, kv_rows=k.shape[0],
             r2t_width=None if r2t is None else r2t.shape[1],
         )  # fmt: skip
         plan = fb.plan

@@ -165,6 +165,7 @@ def test_backend_runs_qwen4_extends_through_the_tile_union(monkeypatch, prefill)
             extend_seq_lens=torch.tensor(b.q_lens, dtype=torch.int32, device="cuda"),
             extend_seq_lens_cpu=b.q_lens,
             seq_lens_cpu=b.kv_lens,
+            seq_lens=b.kv_lens_t.long(),
             req_pool_indices=b.req
             if b.slots
             else torch.ones(1, dtype=torch.int64, device="cuda"),
@@ -195,6 +196,7 @@ def _extend_batch(b):
         extend_seq_lens=torch.tensor(b.q_lens, dtype=torch.int32, device="cuda"),
         extend_seq_lens_cpu=b.q_lens,
         seq_lens_cpu=b.kv_lens,
+        seq_lens=b.kv_lens_t.long(),
         req_pool_indices=torch.ones(1, dtype=torch.int64, device="cuda"),
         attn_cp_metadata=None,
     )

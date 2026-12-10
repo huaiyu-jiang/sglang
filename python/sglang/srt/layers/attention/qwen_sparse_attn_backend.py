@@ -1860,13 +1860,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         topk_indices = topk_indices.to(torch.int32).contiguous()
         extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
         sequence_lens = [int(x) for x in forward_batch.seq_lens_cpu]
-        prefix_lens = [
-            sequence_lens[i] - extend_lens[i] for i in range(len(extend_lens))
-        ]
-        cu_seqlens_q = F.pad(
-            forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
-            (1, 0),
-        ).contiguous()
         if self._sm90_prefill is not None and k is not None and v is not None:
             kv_cache = self.token_to_kv_pool.layer_router.read(layer.layer_id)
             # V is a column slice of the model's qkv projection output (row stride > 512)
@@ -1881,12 +1874,21 @@ class QwenSparseAttnBackend(AttentionBackend):
                 indices=topk_indices,
                 extend_lens=extend_lens,
                 seq_lens=sequence_lens,
+                extend_lens_dev=forward_batch.extend_seq_lens,
+                seq_lens_dev=forward_batch.seq_lens,
                 scale=layer.scaling,
                 req_to_token=self.req_to_token_pool.req_to_token,
                 req_pool_indices=forward_batch.req_pool_indices,
             )
             if output is not None:
                 return self._pad_extend_output(output, num_output_rows)
+        prefix_lens = [
+            sequence_lens[i] - extend_lens[i] for i in range(len(extend_lens))
+        ]
+        cu_seqlens_q = F.pad(
+            forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
+            (1, 0),
+        ).contiguous()
         if not any(prefix_lens):
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),
