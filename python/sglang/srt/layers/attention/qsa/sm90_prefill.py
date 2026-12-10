@@ -1,12 +1,6 @@
-"""Selection and scratch of the SM90 QSA tile-union sparse prefill.
-
-The kernel (``kernels.ops.attention.qsa_prefill.tile_union_sm90``) serves one
-configuration: Qwen4-35B-A3B's QSA layers at TP1 on Hopper (16 q / 2 KV heads,
-head_dim 256, bf16 KV pool, 512 4-token blocks + causal tail = 2051 positions per
-row). ``resolve_qsa_sm90_prefill`` admits it only when every static property holds;
-``QsaSm90Prefill.forward`` returns None for any call outside the contract or the
-scratch reservation, and the caller keeps the Triton path for it.
-"""
+"""SM90 QSA tile-union prefill for Qwen4-35B-A3B at TP1 (16 q / 2 KV heads, head_dim 256,
+bf16 KV, 512 4-token blocks + causal tail = 2051 positions per row); any call outside
+that contract or the scratch reservation returns None and keeps the Triton path."""
 
 from __future__ import annotations
 
@@ -66,13 +60,8 @@ def resolve_qsa_sm90_prefill(
 
 
 class QsaSm90Prefill:
-    """Scratch of the tile-union prefill, allocated and precompiled once per device and
-    shared by every QSA layer (and backend) of the process.
-
-    Sized for extends of up to ``max_tokens`` tokens over up to ``max_requests``
-    requests, contexts up to ``max_context_tokens``. Prefill attention is eager and
-    stream-ordered on one stream, so the scratch is never used by two calls at once.
-    """
+    """Per-device scratch shared by every QSA layer and backend; prefill attention is eager
+    and stream-ordered on one stream, so no two calls use it at once."""
 
     def __init__(
         self,
@@ -148,10 +137,8 @@ class QsaSm90Prefill:
         req_to_token: torch.Tensor,
         req_pool_indices: torch.Tensor,
     ) -> Optional[torch.Tensor]:
-        """Attention of one extend, or None when the call must take the Triton path.
-
-        Without any prefix the kernel reads this extend's K / V rows (k_new / v_new);
-        otherwise it reads the KV pool in place (the extend's K / V already stored)."""
+        """Attention of one extend, or None for the Triton path. Without a prefix it reads
+        k_new / v_new; otherwise the KV pool in place (the extend's K / V already stored)."""
         if extend_lens == seq_lens:
             k, v, r2t, req = k_new, v_new, None, None
         else:
