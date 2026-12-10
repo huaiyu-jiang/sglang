@@ -70,6 +70,7 @@ from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_parallel,
     get_schedule,
@@ -1656,6 +1657,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             block_topk=self.qsa_profile.block_topk,
             kv_sharded=self._kv_shard_pool is not None,
             two_batch_overlap=get_exec().overlap.enable_two_batch_overlap,
+            deterministic=get_exec().deterministic.enable_deterministic_inference,
+            pd_decode_worker=get_disagg().disaggregation_mode == "decode",
         )
         if not gate.enabled:
             logger.info("QSA SM90 tile-union prefill off: %s", gate.reason)

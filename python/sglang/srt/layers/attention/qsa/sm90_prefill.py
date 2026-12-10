@@ -43,6 +43,8 @@ def resolve_qsa_sm90_prefill(
     block_topk: int,
     kv_sharded: bool,
     two_batch_overlap: bool,
+    deterministic: bool,
+    pd_decode_worker: bool,
 ) -> QsaSm90PrefillGate:
     conditions = [
         # gfx90a also reports capability (9, 0)
@@ -54,6 +56,11 @@ def resolve_qsa_sm90_prefill(
         ("no_kv_sharding", not kv_sharded),
         # one scratch per device: two micro-batches must not run prefill attention at once
         ("no_two_batch_overlap", not two_batch_overlap),
+        # the call's tile count picks the attention kernel, so a row's reduction order
+        # would depend on its batch; the Triton prefill is batch-invariant in this mode
+        ("not_deterministic", not deterministic),
+        # receives prefilled KV and never runs an ordinary extend
+        ("not_pd_decode_worker", not pd_decode_worker),
     ]
     reason = next((name for name, ok in conditions if not ok), "")
     return QsaSm90PrefillGate(enabled=not reason, reason=reason)

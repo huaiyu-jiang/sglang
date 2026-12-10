@@ -50,6 +50,7 @@ def _run(prefill, b):
 _VERIFIED = dict(
     is_hip=False, device_capability=(9, 0), kv_dtype=torch.bfloat16, kv_quantized=False,
     kv_head_num=2, kv_head_dim=256, compress_ratio=4, block_topk=512, kv_sharded=False, two_batch_overlap=False,
+    deterministic=False, pd_decode_worker=False,
 )  # fmt: skip
 
 
@@ -66,6 +67,8 @@ _VERIFIED = dict(
         ({"block_topk": 256}, "compress_ratio_4_topk_512"),
         ({"kv_sharded": True}, "no_kv_sharding"),
         ({"two_batch_overlap": True}, "no_two_batch_overlap"),
+        ({"deterministic": True}, "not_deterministic"),
+        ({"pd_decode_worker": True}, "not_pd_decode_worker"),
     ],
 )
 def test_gate_admits_only_the_verified_configuration(change, reason):
@@ -93,8 +96,14 @@ def _fake_backend(monkeypatch, prefill):
         backend_module,
         "get_exec",
         lambda: SimpleNamespace(
-            overlap=SimpleNamespace(enable_two_batch_overlap=False)
+            overlap=SimpleNamespace(enable_two_batch_overlap=False),
+            deterministic=SimpleNamespace(enable_deterministic_inference=False),
         ),
+    )
+    monkeypatch.setattr(
+        backend_module,
+        "get_disagg",
+        lambda: SimpleNamespace(disaggregation_mode="null"),
     )
     monkeypatch.setattr(backend_module, "max_prefill_buffer_tokens", lambda: MAX_TOKENS)
     monkeypatch.setattr(backend_module, "get_qsa_sm90_prefill", lambda **kw: prefill)
