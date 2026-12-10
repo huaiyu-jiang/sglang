@@ -12,6 +12,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.gemm.router_gate_matvec import (
     ROUTER_GATE_MATVEC_MAX_M,
     router_gate_matvec,
@@ -768,6 +769,10 @@ class BailingMoEGate(nn.Module):
         else:
             self.expert_bias = None
 
+        # bf16 copy of an fp32 gate whose values are all bf16; see sync_bf16_weight.
+        self.weight_bf16: Optional[torch.Tensor] = None
+        self._direct_weight_update_error: Optional[str] = None
+
     def forward(self, hidden_states):
         if (
             hidden_states.is_cuda
@@ -779,8 +784,37 @@ class BailingMoEGate(nn.Module):
             # path up to M=8 — by ~2.6-3x at the bs=1 verify shape (M=4) —
             # and ties it at M=1; see router_gate_matvec for the numbers.
             return router_gate_matvec(hidden_states, self.weight)
+        if self.weight_bf16 is not None and hidden_states.dtype == torch.bfloat16:
+            # bf16 x bf16 products are exact in fp32: the fp32 GEMM's result up to
+            # summation order, on tensor cores instead of an FFMA SGEMM.
+            return linear_bf16_fp32(hidden_states, self.weight_bf16)
         logits = F.linear(hidden_states.to(self.weight.dtype), self.weight, None)
         return logits
+
+    @torch.no_grad()
+    def sync_bf16_weight(self) -> None:
+        """Keep ``weight_bf16`` equal to an fp32 CUDA gate whose values are all
+        bf16 (checkpoints store the gate in bf16). Called after every weight load."""
+        if self.weight.dtype != torch.float32 or not self.weight.is_cuda:
+            return
+        weight_bf16 = self.weight.to(torch.bfloat16)
+        if not torch.equal(weight_bf16.float(), self.weight):
+            if self.weight_bf16 is not None:
+                raise RuntimeError(
+                    "The fp32 MoE router gate no longer holds bf16 values after "
+                    "this weight update, but captured CUDA graphs run its bf16 "
+                    "copy; restart the server to serve these weights."
+                )
+            return
+        if self.weight_bf16 is None:
+            self.weight_bf16 = weight_bf16
+            self._direct_weight_update_error = (
+                "Direct weight updates skip the refresh of the bf16 copy of the "
+                "Bailing MoE router gate; update through load_weights instead."
+            )
+        else:
+            # In place: captured CUDA graphs read the copy by address.
+            self.weight_bf16.copy_(weight_bf16)
 
 
 def _get_bailing_num_shared_experts(config: PretrainedConfig) -> int:
@@ -2303,6 +2337,9 @@ class BailingMoeV3ForCausalLM(nn.Module):
             )
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        for module in self.modules():
+            if isinstance(module, BailingMoE):
+                module.gate.sync_bf16_weight()
         if is_nextn:
             layer_ids = [self.config.num_hidden_layers]
         else:
