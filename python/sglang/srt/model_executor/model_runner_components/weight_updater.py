@@ -122,6 +122,18 @@ def _direct_weight_update_error(model: torch.nn.Module) -> Optional[str]:
     return None
 
 
+def _unservable_weights_error(
+    model: torch.nn.Module, named_tensors: List[Tuple[str, torch.Tensor]]
+) -> Optional[str]:
+    """Why ``model`` cannot serve these weights after an online update. Checked
+    before anything is written, so a refused update leaves the old weights."""
+    for module in model.modules():
+        check = getattr(module, "_unservable_weights_error", None)
+        if check is not None and (error := check(named_tensors)) is not None:
+            return error
+    return None
+
+
 def _in_weight_scope(method):
     """Run a weight-changing operation in the updater's ``weight_scope``."""
 
@@ -457,6 +469,8 @@ class WeightUpdater:
     ) -> Tuple[bool, str]:
         assert_weight_cache_inactive("update_weights_from_distributed")
         error = _unsupported_derived_weight_cache_error(self.get_model())
+        if error is None:
+            error = _unservable_weights_error(self.get_model(), named_tensors)
         if error is not None:
             return False, error
         try:
@@ -515,6 +529,9 @@ class WeightUpdater:
             (name, _unwrap_tensor(tensor, rank=rank, device=infered_device))
             for name, tensor in named_tensors
         ]
+        error = _unservable_weights_error(self.get_model(), named_tensors)
+        if error is not None:
+            return False, error
         if load_format == "direct":
             _model_load_weights_direct(self.get_model(), named_tensors)
         elif load_format in self.custom_weight_loaders:
@@ -554,6 +571,9 @@ class WeightUpdater:
             flattened_tensor=flattened_tensor, metadata=converted_metadata
         )
         reconstructed_tensors = bucket.reconstruct_tensors()
+        error = _unservable_weights_error(self.get_model(), reconstructed_tensors)
+        if error is not None:
+            return False, error
 
         # Load the reconstructed tensors using the standard method
         with _partial_weight_update_scope():

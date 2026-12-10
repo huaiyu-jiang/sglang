@@ -305,6 +305,8 @@ class BailingMoeForCausalLMNextN(nn.Module):
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         self.base_load_weights_func(self, weights, is_nextn=True)
 
+    _unservable_weights_error = BailingMoeV3ForCausalLM._unservable_weights_error
+
     def post_load_weights(self, is_nextn=True, weight_names=None):
         # `is_nextn` is pinned to True for the NextN subclass; the parameter is kept
         # only because the underlying `load_weights` flow calls `self.post_load_weights`

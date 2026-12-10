@@ -12,6 +12,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.gemm.router_gate_matvec import (
     ROUTER_GATE_MATVEC_MAX_M,
     router_gate_matvec,
@@ -863,6 +864,13 @@ class BailingMLP(nn.Module):
         return x
 
 
+_FP32_GATE_UPDATE_ERROR = (
+    "This weight update gives an fp32 MoE router gate values that bf16 cannot "
+    "hold, but captured CUDA graphs may read the gate's bf16 copy. Send the gate "
+    "in bf16, or restart the server from these weights."
+)
+
+
 class BailingMoEGate(nn.Module):
     def __init__(
         self,
@@ -889,6 +897,9 @@ class BailingMoEGate(nn.Module):
         else:
             self.expert_bias = None
 
+        # bf16 copy of an fp32 gate whose values are all bf16; see sync_bf16_weight.
+        self.weight_bf16: Optional[torch.Tensor] = None
+
     def forward(self, hidden_states):
         if (
             hidden_states.is_cuda
@@ -900,8 +911,37 @@ class BailingMoEGate(nn.Module):
             # path up to M=8 — by ~2.6-3x at the bs=1 verify shape (M=4) —
             # and ties it at M=1; see router_gate_matvec for the numbers.
             return router_gate_matvec(hidden_states, self.weight)
+        if self.weight_bf16 is not None and hidden_states.dtype == torch.bfloat16:
+            # bf16 x bf16 products are exact in fp32, so only the accumulation
+            # rounds differently from the fp32 GEMM, which runs on FFMA units.
+            return linear_bf16_fp32(hidden_states, self.weight_bf16)
         logits = F.linear(hidden_states.to(self.weight.dtype), self.weight, None)
         return logits
+
+    @torch.no_grad()
+    def sync_bf16_weight(self) -> None:
+        """Make ``weight_bf16`` follow ``weight``, for an fp32 gate on NVIDIA GPUs
+        whose values are all bf16 (checkpoints store the gate in bf16)."""
+        if (
+            not _is_cuda
+            or self.weight.dtype != torch.float32
+            or not self.weight.is_cuda
+        ):
+            return
+        weight_bf16 = self.weight.to(torch.bfloat16)
+        if not torch.equal(weight_bf16.float(), self.weight):
+            if self.weight_bf16 is not None:
+                raise RuntimeError(_FP32_GATE_UPDATE_ERROR)
+            return
+        if self.weight_bf16 is None:
+            self.weight_bf16 = weight_bf16
+        else:
+            # In place: captured CUDA graphs read the copy by address.
+            self.weight_bf16.copy_(weight_bf16)
+
+    def _refresh_after_direct_weight_update(self) -> None:
+        if self.weight_bf16 is not None:
+            self.sync_bf16_weight()
 
 
 def _get_bailing_num_shared_experts(config: PretrainedConfig) -> int:
@@ -2466,7 +2506,28 @@ class BailingMoeV3ForCausalLM(nn.Module):
                 f"Shared experts fusion optimization is enabled with {self.num_fused_shared_experts} fused shared expert(s).",
             )
 
+    def _unservable_weights_error(
+        self, named_tensors: Iterable[Tuple[str, torch.Tensor]]
+    ) -> Optional[str]:
+        if not any(
+            isinstance(module, BailingMoEGate) and module.weight_bf16 is not None
+            for module in self.modules()
+        ):
+            return None
+        for name, tensor in named_tensors:
+            if name.endswith(".mlp.gate.weight") and not torch.equal(
+                tensor.to(torch.bfloat16).to(tensor.dtype), tensor
+            ):
+                return _FP32_GATE_UPDATE_ERROR
+        return None
+
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        for name, module in self.named_modules():
+            # A partial update may leave the other gates unwritten so far.
+            if isinstance(module, BailingMoE) and (
+                weight_names is None or f"{name}.gate.weight" in weight_names
+            ):
+                module.gate.sync_bf16_weight()
         if is_nextn:
             layer_ids = [self.config.num_hidden_layers]
         else:

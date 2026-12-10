@@ -326,6 +326,9 @@ class BailingMoeV3VLForConditionalGeneration(nn.Module):
         # model.word_embeddings; retain the private model.model alias.
         return name.replace("model.model.", "model.", 1)
 
+    def post_load_weights(self) -> None:
+        self.model.post_load_weights()
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> Set[str]:
         params_dict = dict(self.named_parameters(remove_duplicate=False))
         loaded_non_text: Set[str] = set()
