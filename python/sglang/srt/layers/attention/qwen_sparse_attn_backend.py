@@ -1869,10 +1869,13 @@ class QwenSparseAttnBackend(AttentionBackend):
         ).contiguous()
         if self._sm90_prefill is not None and k is not None and v is not None:
             kv_cache = self.token_to_kv_pool.layer_router.read(layer.layer_id)
+            # V is a column slice of the model's qkv projection output (row stride > 512)
+            k_new = k[:num_valid_rows].reshape(num_valid_rows, -1, layer.head_dim)
+            v_new = v[:num_valid_rows].reshape(num_valid_rows, -1, layer.head_dim)
             output = self._sm90_prefill.forward(
                 q=q.contiguous(),
-                k_new=k[:num_valid_rows].reshape(num_valid_rows, -1, layer.head_dim),
-                v_new=v[:num_valid_rows].reshape(num_valid_rows, -1, layer.head_dim),
+                k_new=k_new.contiguous(),
+                v_new=v_new.contiguous(),
                 k_cache=kv_cache.key(),
                 v_cache=kv_cache.value(),
                 indices=topk_indices,

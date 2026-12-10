@@ -119,7 +119,8 @@ def _fake_backend(monkeypatch, prefill):
 
 @requires_sm90
 def test_backend_runs_qwen4_extends_through_the_tile_union(monkeypatch, prefill):
-    """The backend takes the tile-union path for both extend kinds once the gate admits it."""
+    """The backend takes the tile-union path for both extend kinds once the gate admits it,
+    with K / V in the model's layout (a fresh prompt's strided V used to fall back)."""
     backend = _fake_backend(monkeypatch, prefill)
     backend.req_to_token_pool = ReqToTokenPool.__new__(ReqToTokenPool)
     backend.req_to_token_pool.size = 8
@@ -169,10 +170,22 @@ def test_backend_runs_qwen4_extends_through_the_tile_union(monkeypatch, prefill)
             else torch.ones(1, dtype=torch.int64, device="cuda"),
             attn_cp_metadata=None,
         )
+        # K / V as the model passes them: column slices of the qkv projection output
+        qkv = torch.empty(
+            (b.T, 2 * HQ * D + 2 * HKV * D), dtype=torch.bfloat16, device="cuda"
+        )
+        _, k, v = qkv.split([2 * HQ * D, HKV * D, HKV * D], dim=-1)
+        k.copy_(b.k[: b.T].view(b.T, -1))
+        v.copy_(b.v[: b.T].view(b.T, -1))
         out = backend.forward_extend(
-            b.q.view(b.T, -1), b.k[: b.T].view(b.T, -1), b.v[: b.T].view(b.T, -1), layer, batch,
-            save_kv_cache=False, topk_indices=b.idx,
-        )  # fmt: skip
+            b.q.view(b.T, -1),
+            k,
+            v,
+            layer,
+            batch,
+            save_kv_cache=False,
+            topk_indices=b.idx,
+        )
         assert torch.equal(out.view(b.T, HQ, D), _run(prefill, b))
 
 
