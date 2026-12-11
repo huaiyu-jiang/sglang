@@ -150,7 +150,8 @@ class QsaSm90Prefill:
         """Attention of one extend, or None for the Triton path. Without a prefix it reads
         k_new / v_new; otherwise the KV pool in place (the extend's K / V already stored)."""
         if extend_lens == seq_lens:
-            k, v, r2t, req = k_new, v_new, None, None
+            # V is a column slice of the model's qkv projection output (row stride > 512)
+            k, v, r2t, req = k_new.contiguous(), v_new.contiguous(), None, None
         else:
             k, v, r2t = k_cache, v_cache, req_to_token
             req = req_pool_indices.to(torch.int64)
