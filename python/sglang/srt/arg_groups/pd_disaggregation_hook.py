@@ -79,7 +79,10 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 "Decode host receive does not yet support HiSparse or role switching"
             )
 
-        if cfg.disaggregation_decode_retraction_backup == "cpu_tensor":
+        if cfg.disaggregation_decode_retraction_backup in (
+            "cpu_tensor",
+            "rebootstrap",
+        ):
             raise ValueError("Decode host KV buffering requires host_pool retraction")
         declare_resolution(
             server_args,

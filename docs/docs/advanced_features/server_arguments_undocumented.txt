@@ -13,7 +13,6 @@
 --disable-aiter-allreduce-fusion-in-prefill
 --disaggregation-decode-extra-slots
 --disaggregation-decode-host-receive-threshold
---disaggregation-decode-retraction-backup
 --disaggregation-enable-kv-checksum
 --dsa-paged-mqa-logits-backend
 --dsv4-attn-backend

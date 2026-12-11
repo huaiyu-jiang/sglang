@@ -1198,7 +1198,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.request_retirer.retire_unadmitted(req)
             return
         if is_retracted and retraction_needs_rebootstrap(
-            self.token_to_kv_pool_allocator
+            self.token_to_kv_pool_allocator,
+            backend=get_disagg().disaggregation_decode_retraction_backup,
         ):
             req.time_stats.set_retract_time()
             is_retracted = False

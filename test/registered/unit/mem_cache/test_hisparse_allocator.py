@@ -233,7 +233,7 @@ class TestHiSparseRetraction(CustomTestCase):
         from sglang.srt.mem_cache.common import retraction_needs_rebootstrap
 
         allocator = object.__new__(HiSparseTokenToKVPoolAllocator)
-        self.assertTrue(retraction_needs_rebootstrap(allocator))
+        self.assertTrue(retraction_needs_rebootstrap(allocator, backend="cpu_tensor"))
 
 
 if __name__ == "__main__":

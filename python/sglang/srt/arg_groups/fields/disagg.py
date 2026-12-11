@@ -128,10 +128,14 @@ class Disagg(msgspec.Struct):
                 "'cpu_tensor' uses per-request CPU tensors. 'host_pool' uses "
                 "a reserved HiCache pool and does not fall back on exhaustion. "
                 "'none' keeps no backup: a retracted request is aborted with "
-                "503 for the client to retry. "
+                "503 for the client to retry. 'rebootstrap' keeps no backup "
+                "either: the prefill server recomputes the KV of the prompt and "
+                "the output so far, and the request resumes where it stopped. A "
+                "request that token ids alone cannot rebuild, such as a multimodal, "
+                "input embeds or LoRA request, is aborted with 503, as with 'none'. "
                 "If omitted, the backend is inferred from the decode KV pool."
             ),
-            choices=["cpu_tensor", "host_pool", "none"],
+            choices=["cpu_tensor", "host_pool", "none", "rebootstrap"],
         ),
     ] = None
     num_reserved_decode_tokens: A[

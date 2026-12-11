@@ -849,6 +849,8 @@ class Req(ReqDllmMixin):
             and self.positional_embed_overrides is None
             # The replayed payload has no block boundaries, so its KV would be causal.
             and self.bidir_prefix_len < 0
+            # The payload names no adapter, so its KV would be the base model's.
+            and self.lora_id is None
         )
 
     @property

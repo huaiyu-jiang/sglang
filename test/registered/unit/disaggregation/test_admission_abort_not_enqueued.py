@@ -32,6 +32,7 @@ from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
 from sglang.srt.disaggregation.utils import is_unadmitted_reject
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.scheduler_components import request_retirer
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -327,6 +328,77 @@ class TestAdmissionAbortNotEnqueued(CustomTestCase):
         self.assertEqual(req.finished_reason.status_code, HTTPStatus.BAD_REQUEST)
         self.assertIsNone(req.to_finish)
         sched.output_streamer.stream_output.assert_called_once()
+
+
+class TestRebootstrapRetractionBackend(CustomTestCase):
+    """The retraction and the requeue decide separately whether the prefill
+    recomputes a request. If they disagree, the request joins `retracted_queue`
+    with no backup to restore and never resumes."""
+
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                disaggregation_mode="decode",
+                disaggregation_decode_retraction_backup="rebootstrap",
+            ),
+            role="test",
+        )
+        # A plain pool, which would also offer a host copy.
+        self.allocator = MagicMock(state=None)
+        self.allocator.get_kvcache.return_value.device = "cpu"
+
+    def _retract(self, req):
+        req.output_ids.extend([1, 2, 3])
+        req.send_token_offset = 2
+        req.kv.req_pool_idx = 0
+        req.kv.kv_allocated_len = req.seqlen
+        retirer = release_only_retirer(
+            SimpleNamespace(
+                req_to_token_pool=MagicMock(),
+                token_to_kv_pool_allocator=self.allocator,
+            )
+        )
+
+        def release(req, tree_cache, *, checkpoint):
+            req.kv.req_pool_idx = None
+            req.kv.kv_allocated_len = 0
+
+        with (
+            patch.object(request_retirer, "release_kv_cache", release),
+            patch.object(request_retirer, "evict_from_tree_cache"),
+        ):
+            return retirer.retract(req, evict_for_req_count=0, offload_kv=True)
+
+    def test_retracted_request_goes_back_to_the_prefill(self):
+        req = _make_req(prompt_len=8)
+        self.assertTrue(self._retract(req))
+        self.allocator.get_cpu_copy.assert_not_called()
+        self.assertIsNone(req.kv.retraction_backup)
+
+        q = _decode_queue(_make_scheduler())
+        q.token_to_kv_pool_allocator = self.allocator
+        _admit_decode(q, req, is_retracted=True)
+        self.assertEqual(list(q.retracted_queue), [])
+        q._create_receiver_and_enqueue.assert_called_once_with(req, is_rebootstrap=True)
+        # The stream resumes after the last output token: nothing sent is lost,
+        # and the prefill recomputes up to the token decode feeds next.
+        self.assertEqual((list(req.output_ids), req.send_token_offset), ([1, 2, 3], 2))
+        self.assertEqual(
+            req.build_rebootstrap_payload()["input_ids"], [*range(8), 1, 2]
+        )
+
+    def test_request_token_ids_cannot_rebuild_does_not_resume(self):
+        """Its recompute would return KV of another input: without the images, or
+        of the base model instead of the adapter."""
+        for field in ("multimodal_inputs", "lora_id"):
+            with self.subTest(field=field):
+                req = _make_req(prompt_len=8)
+                setattr(req, field, "set")
+                self.assertFalse(self._retract(req))
+                self.assertIsNone(req.kv.retraction_backup)
 
 
 if __name__ == "__main__":

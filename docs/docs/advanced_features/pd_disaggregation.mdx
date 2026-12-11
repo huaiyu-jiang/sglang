@@ -79,6 +79,32 @@ destination registration. Older decode workers do not enforce this check. Keep
 `early` on both sides until every worker has been upgraded, then enable the new
 policy on both sides.
 
+## Decode retraction
+
+When the decode KV pool runs out, decode retracts running requests, by default those with the
+fewest output tokens first, and frees their KV. `--disaggregation-decode-retraction-backup`
+on the decode server selects how a retracted request continues:
+
+| Value | KV of a retracted request | What the client sees |
+|---|---|---|
+| `cpu_tensor` | Copied to per-request CPU tensors and restored | A stall until the KV pool has room |
+| `host_pool` | Copied to a reserved HiCache host pool and restored | The same stall; an error when the host pool is full |
+| `rebootstrap` | Dropped; the prefill server recomputes it from the prompt and the output so far | The same stall plus the recompute and the transfer |
+| `none` | Dropped | An error with status 503, also in the middle of a stream |
+
+If the flag is not set, decode picks `host_pool` or `cpu_tensor` from its KV pool.
+
+With `rebootstrap`, the request keeps the output it has already sent and continues
+with the next token. Use it when the KV pool has no host copy and clients should not
+see a partial answer. Each recompute adds a prefill of the prompt plus the output so
+far while the decode pool is already full, and a request can be retracted more than
+once, so prefer `none` when clients can retry on another server. Requests that token ids
+alone cannot rebuild, such as multimodal, input embeds and LoRA requests, are aborted
+with 503.
+
+DeepSeek-V4 and HiSparse KV pools have no host copy. They recompute with every value
+except `none`.
+
 ## Profiling in PD Disaggregation Mode
 
 When you need to profile prefill or decode workers in PD disaggregation mode, please refer to the [Profile In PD Disaggregation Mode](../developer_guide/benchmark_and_profiling#profile-in-pd-disaggregation-mode) section in the Benchmark and Profiling guide. Due to torch profiler limitations, prefill and decode workers must be profiled separately using dedicated command-line options.
