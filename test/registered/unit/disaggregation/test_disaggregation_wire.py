@@ -3476,7 +3476,8 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
 
     def test_rebootstrap_commit_keeps_emitted_output(self):
         """A PD rebootstrap with output keeps its output ids and their sampling-mask
-        rows; the prefill worker's fresh token and row are dropped."""
+        rows; the prefill worker's fresh token and row are dropped. So is its cache
+        hit, which can cover output tokens and exceed the prompt."""
         with (
             envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True),
             envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES.override(4096),
@@ -3493,6 +3494,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 sampling_logprobs=[-1.25, -1.5, -2.0],
             )
             prefill_req.customized_info = {"token_ids": [101]}
+            prefill_req.cached_tokens = prefill_req.cached_tokens_device = 4
             buffers.set_buf(prefill_req)
             queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
             queue.scheduler = SimpleNamespace(
@@ -3516,6 +3518,8 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 bootstrap_room=9,
                 output_ids=[5, 6],
                 customized_info={"token_ids": [5, 6]},
+                cached_tokens=2,
+                cached_tokens_device=2,
                 return_logprob=False,
                 return_sampling_mask=True,
                 sampling_logprobs_mode="support",
@@ -3534,6 +3538,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
 
             self.assertEqual(req.output_ids, [5, 6])
             self.assertEqual(req.customized_info, {"token_ids": [5, 6]})
+            self.assertEqual((req.cached_tokens, req.cached_tokens_device), (2, 2))
             self.assertEqual(
                 req.sampling_mask_rows.take().to_lists(support_logprobs=True),
                 ([[5, 1], [6, 2]], [[-0.5, -2.25], [-0.25, -1.75]]),
