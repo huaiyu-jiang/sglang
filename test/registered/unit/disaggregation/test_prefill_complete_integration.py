@@ -1474,6 +1474,30 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(receiver.poll(), KVPoll.Success)
         self.assertNotIn(1, self.decode.failure_records)
 
+    def test_late_recompute_http_error_is_ignored_under_early_allocation(self):
+        """The recompute's HTTP request can fail (read timeout, reset connection)
+        after its KV has arrived. That must not fail the resumed request, nor the
+        next recompute if the request is retracted again: it reuses the room."""
+        self.decode.defer_decode_allocation = False
+        with get_context().override_server_args(
+            disaggregation_decode_allocation_policy="early"
+        ):
+            first = self.receiver(policy="early")
+            self.decode.update_status(1, KVPoll.Success)
+            # Not polled yet.
+            self.decode._fail_prefill_recompute(first, "late HTTP error")
+            self.assertEqual(first.poll(), KVPoll.Success)
+            first.clear()
+
+            second = self.receiver(policy="early")
+            self.decode._fail_prefill_recompute(first, "late HTTP error")
+        self.assertEqual(second.poll(), KVPoll.WaitingForInput)
+        self.assertEqual(list(self.wire), [], "no ABORT reaches the prefill")
+        self.assertEqual(self.decode.failure_records, {})
+        # A failure of the recompute in flight still ends it.
+        self.decode._fail_prefill_recompute(second, "HTTP error")
+        self.assertEqual(second.poll(), KVPoll.Failed)
+
     def test_receiver_retirement_waits_for_recompute_error_callback(self):
         receiver = self.receiver()
         error_started = threading.Event()

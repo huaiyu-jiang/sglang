@@ -1815,14 +1815,14 @@ class CommonKVManager(BaseKVManager):
         ``AbortReq``.
         """
         with kv_receiver._lifecycle_lock:
-            if self.defer_decode_allocation and (
+            if (
                 not kv_receiver._owns_bootstrap_room
                 or kv_receiver.conclude_state == KVPoll.Success
                 or self.request_status.get(kv_receiver.bootstrap_room) == KVPoll.Success
             ):
-                # The HTTP response can arrive after KV transfer has succeeded.
-                # Serialize errors with polling/retirement so an old callback
-                # cannot leave a failure record for a reused room.
+                # The HTTP error can arrive after the KV transfer has succeeded;
+                # aborting then would fail the resumed request, or a later
+                # recompute that reuses its room.
                 return
             kv_receiver.abort()
             self.record_failure(kv_receiver.bootstrap_room, reason)
