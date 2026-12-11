@@ -1872,7 +1872,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 extend_lens=extend_lens,
                 seq_lens=sequence_lens,
                 extend_lens_dev=forward_batch.extend_seq_lens,
-                seq_lens_dev=forward_batch.seq_lens,
+                seq_lens_dev=self._resolve_metadata(forward_batch).sequence_lengths,
                 scale=layer.scaling,
                 req_to_token=self.req_to_token_pool.req_to_token,
                 req_pool_indices=forward_batch.req_pool_indices,

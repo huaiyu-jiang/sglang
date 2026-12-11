@@ -113,8 +113,14 @@ def _fake_backend(monkeypatch, prefill):
     backend.compress_ratio = 4
     backend._kv_shard_pool = None
     backend.device = torch.device("cuda")
-    backend.forward_metadata = None
     return backend
+
+
+def _metadata(b):
+    return SimpleNamespace(
+        indexer_metadata=SimpleNamespace(prefill_tp_layout=None),
+        sequence_lengths=b.kv_lens_t,
+    )
 
 
 @requires_sm90
@@ -160,6 +166,7 @@ def test_backend_runs_qwen4_extends_through_the_tile_union(monkeypatch, prefill)
             else torch.zeros((2, 4096), dtype=torch.int32, device="cuda")
         )
         layer = SimpleNamespace(tp_q_head_num=HQ, head_dim=D, layer_id=3, scaling=SCALE)
+        backend.forward_metadata = _metadata(b)
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             extend_seq_lens=torch.tensor(b.q_lens, dtype=torch.int32, device="cuda"),
@@ -209,6 +216,7 @@ def test_backend_keeps_the_triton_prefill_for_calls_outside_the_contract(
     backend = _fake_backend(monkeypatch, prefill)
     backend._sm90_prefill = prefill
     b = _batch(52, [(4096, 4096)], slots=False)
+    backend.forward_metadata = _metadata(b)
     pool = torch.zeros((b.T + 64, HKV, D), dtype=torch.bfloat16, device="cuda")
     backend.token_to_kv_pool = SimpleNamespace(
         layer_router=SimpleNamespace(

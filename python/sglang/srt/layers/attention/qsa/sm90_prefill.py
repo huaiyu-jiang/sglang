@@ -122,10 +122,11 @@ class QsaSm90Prefill:
                 kv_rows=kv_rows, r2t_width=r2t_width, scratch=self.scratch,
                 cute_ready=self.cute_ready,
             )  # fmt: skip
+            cu_q = None
+            if not plan.fallback:
+                cu_q = F.pad(extend_lens_dev[:B].cumsum(0, dtype=torch.int64), (1, 0))
             self._batch = _ForwardBatchPlan(
-                plan=plan,
-                cu_q=F.pad(extend_lens_dev[:B].cumsum(0, dtype=torch.int64), (1, 0)),
-                kv_lens=seq_lens_dev[:B].to(torch.int32),
+                plan=plan, cu_q=cu_q, kv_lens=seq_lens_dev[:B]
             )
             self._batch_key = key
         return self._batch
@@ -148,7 +149,8 @@ class QsaSm90Prefill:
         req_pool_indices: torch.Tensor,
     ) -> Optional[torch.Tensor]:
         """Attention of one extend, or None for the Triton path. Without a prefix it reads
-        k_new / v_new; otherwise the KV pool in place (the extend's K / V already stored)."""
+        k_new / v_new; otherwise the KV pool in place (the extend's K / V already stored).
+        seq_lens_dev is int32 (the backend's metadata lengths)."""
         if extend_lens == seq_lens:
             # V is a column slice of the model's qkv projection output (row stride > 512)
             k, v, r2t, req = k_new.contiguous(), v_new.contiguous(), None, None
@@ -179,7 +181,7 @@ class QsaSm90Prefill:
 
 class _ForwardBatchPlan(msgspec.Struct, frozen=True):
     plan: TileUnionPlan
-    cu_q: torch.Tensor  # int64 [B + 1]
+    cu_q: Optional[torch.Tensor]  # int64 [B + 1]; None for a fallback plan
     kv_lens: torch.Tensor  # int32 [B]
 
 
