@@ -387,6 +387,9 @@ class QSAPoolView(msgspec.Struct, frozen=True):
     token_topk: int
 
 
+_SM90_PREFILL_MAX_REQUESTS = 1024
+
+
 class QwenSparseAttnBackend(AttentionBackend):
     """QSA backend using trtllm-gen decode (SM100/SM120), FA3 paged decode over the
     pool (SM90, bf16 KV), and a packed FA2/FA4 fallback."""
@@ -1663,12 +1666,25 @@ class QwenSparseAttnBackend(AttentionBackend):
         if not gate.enabled:
             logger.info("QSA SM90 tile-union prefill off: %s", gate.reason)
             return None
-        return get_qsa_sm90_prefill(
-            max_tokens=max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens,
-            max_requests=self.req_to_token_pool.size,
-            max_context_tokens=self.req_to_token_pool.row_width,
-            device=self.device or torch.cuda.current_device(),
-        )
+        try:
+            return get_qsa_sm90_prefill(
+                max_tokens=max_prefill_buffer_tokens()
+                or get_schedule().max_prefill_tokens,
+                # Arbitrary bound on the scratch; a batch with more requests falls back.
+                max_requests=min(
+                    self.req_to_token_pool.size, _SM90_PREFILL_MAX_REQUESTS
+                ),
+                max_context_tokens=self.req_to_token_pool.row_width,
+                device=self.device or torch.cuda.current_device(),
+            )
+        except torch.OutOfMemoryError:
+            # The scratch is allocated after the KV pool, outside the memory plan.
+            logger.warning(
+                "QSA SM90 tile-union prefill off: its scratch does not fit in the "
+                "memory left after the KV pool"
+            )
+            torch.cuda.empty_cache()
+            return None
 
     def _can_defer_block_expansion(self, forward_mode):
         return (

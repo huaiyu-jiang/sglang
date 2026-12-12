@@ -116,6 +116,30 @@ def _fake_backend(monkeypatch, prefill):
     return backend
 
 
+def test_scratch_that_does_not_fit_keeps_the_triton_prefill(monkeypatch):
+    """The scratch is allocated after the KV pool: running out of memory there turns
+    the path off instead of aborting startup, and a large request table does not
+    grow the scratch past its bound."""
+    asked = {}
+
+    def out_of_memory(**kwargs):
+        asked.update(kwargs)
+        raise torch.OutOfMemoryError("CUDA out of memory")
+
+    backend = _fake_backend(monkeypatch, None)
+    monkeypatch.setattr(backend_module, "get_qsa_sm90_prefill", out_of_memory)
+    monkeypatch.setattr(
+        backend_module.torch.cuda, "get_device_capability", lambda: (9, 0)
+    )
+    monkeypatch.setattr(backend_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(backend_module.torch.cuda, "empty_cache", lambda: None)
+    backend.req_to_token_pool = ReqToTokenPool.__new__(ReqToTokenPool)
+    backend.req_to_token_pool.size = 8192
+    backend.req_to_token_pool.req_to_token = torch.zeros((1, 16), dtype=torch.int32)
+    assert backend._init_sm90_prefill() is None
+    assert asked["max_requests"] == backend_module._SM90_PREFILL_MAX_REQUESTS
+
+
 def _metadata(b):
     return SimpleNamespace(
         indexer_metadata=SimpleNamespace(prefill_tp_layout=None),
