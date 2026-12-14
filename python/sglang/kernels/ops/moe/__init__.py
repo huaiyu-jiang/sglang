@@ -52,6 +52,11 @@ _register_op(
     capabilities=CUDA_SM90_ONLY,
 )
 _register_op(
+    "moe.routed_moe_fp8_prefill_sm90",
+    KernelBackend.JIT,
+    capabilities=CUDA_SM90_ONLY,
+)
+_register_op(
     "moe.shared_expert_gate",
     KernelBackend.TRITON,
     capabilities=CUDA_SM90_PLUS,

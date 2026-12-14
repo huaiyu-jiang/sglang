@@ -8,7 +8,7 @@ import torch
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import publish_build_topology
 
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 E, TOPK, HIDDEN, INTER = 256, 8, 2048, 512
 
@@ -175,3 +175,67 @@ def test_expert_repeated_within_a_token(weights):
     err_ours = (_ours(weights, x, ids, tw).float() - ref).norm() / ref.norm()
     err_main = (_main_triton(weights, x, ids, tw).float() - ref).norm() / ref.norm()
     assert err_ours <= 1.1 * err_main + 1e-3, (float(err_ours), float(err_main))
+
+
+def _deep_gemm_ready() -> bool:
+    from sglang.srt.layers.moe.routed_moe_fp8_sm90 import _deep_gemm_ready
+
+    return _deep_gemm_ready()
+
+
+def _ours_prefill(wt, x, ids, tw):
+    from sglang.kernels.ops.moe import routed_moe_fp8_prefill_sm90 as pre
+    from sglang.srt.layers.moe.routed_moe_fp8_sm90 import _deep_gemm_down
+
+    pre.prepare_workspace(x.device)
+    return pre.routed_moe_fp8_prefill_sm90(
+        x=x,
+        topk_ids=ids,
+        topk_weights=tw,
+        w13_blocked=wt["w13b"],
+        w13_scale=wt["s13"],
+        w2=wt["w2"],
+        w2_scale=wt["s2"],
+        down_gemm=_deep_gemm_down,
+    )
+
+
+needs_deep_gemm = pytest.mark.skipif(
+    not torch.cuda.is_available() or not _deep_gemm_ready(), reason="DeepGEMM JIT"
+)
+
+
+@needs_deep_gemm
+@pytest.mark.parametrize("m", [1024, 4096, 4097, 8193], ids=lambda m: f"M{m}")
+def test_prefill_error_no_worse_than_main_triton(weights, m):
+    """The prefill kernels are as accurate as Triton fused_experts at each path split and a one-row second chunk."""
+    x, ids, tw = _routing(m, hot=True, seed=m)
+    ref = _fp32_reference(weights, x, ids, tw)
+    err_ours = (_ours_prefill(weights, x, ids, tw).float() - ref).norm() / ref.norm()
+    err_main = (_main_triton(weights, x, ids, tw).float() - ref).norm() / ref.norm()
+    assert err_ours <= 1.1 * err_main + 1e-3, (float(err_ours), float(err_main))
+
+
+@needs_deep_gemm
+@pytest.mark.parametrize("m", [2048, 5000], ids=["triton", "gathered"])
+def test_prefill_slots_routed_to_no_expert_contribute_zero(weights, m):
+    """A slot with expert id -1 adds nothing to its token on either prefill path, even with stale per-slot rows."""
+    x, ids, tw = _routing(m, hot=False, seed=9)
+    ids[0, 3] = -1
+    ids[-3:, :] = -1
+    same_math = _ours_prefill(weights, x, ids.clamp(min=0), tw * (ids >= 0))
+    # Leaves nonzero data in every per-slot row.
+    _ours_prefill(weights, x, ids.clamp(min=0), tw)
+    out = _ours_prefill(weights, x, ids, tw)
+    assert torch.equal(out, same_math)
+    assert torch.count_nonzero(out[-3:]) == 0
+
+
+@needs_deep_gemm
+@pytest.mark.parametrize("m", [4096, 8192], ids=lambda m: f"M{m}")
+def test_prefill_bitwise_run_to_run_deterministic(weights, m):
+    """Repeated prefill calls on identical inputs return identical bits."""
+    x, ids, tw = _routing(m, hot=True, seed=5)
+    first = _ours_prefill(weights, x, ids, tw)
+    for _ in range(10):
+        assert torch.equal(_ours_prefill(weights, x, ids, tw), first)

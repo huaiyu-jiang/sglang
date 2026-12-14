@@ -35,11 +35,66 @@ _W13_SCALE_SHAPE = (_E, 2 * _INTER // 128, _HIDDEN // 128)
 _W2_SCALE_SHAPE = (_E, _HIDDEN // 128, _INTER // 128)
 
 
+# Measured on H200: the prefill kernels win from 1024 rows (1.03x vs Triton fused_experts);
+# the decode kernels are at 1.0x at 960 rows.
+PREFILL_MIN_M = 1024
+
+
 def _kernels():
     # FusedMoE imports this module on every platform; the kernels need Triton on SM90.
     from sglang.kernels.ops.moe import routed_moe_fp8_sm90
 
     return routed_moe_fp8_sm90
+
+
+def _prefill_kernels():
+    from sglang.kernels.ops.moe import routed_moe_fp8_prefill_sm90
+
+    return routed_moe_fp8_prefill_sm90
+
+
+def _deep_gemm_ready() -> bool:
+    # The prefill kernels hand the down GEMM to DeepGEMM's m-grouped contiguous layout with 128-row segments.
+    from sglang.srt.layers import deep_gemm_wrapper
+
+    if not deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
+        return False
+    from sglang.srt.layers.deep_gemm_wrapper.compile_utils import (
+        contiguous_m_alignment,
+    )
+
+    return contiguous_m_alignment() == 128
+
+
+def _compile_deep_gemm_down(layer: FusedMoE) -> None:
+    # The wrapper compiles the shape for every M on its first call; do it here, before KV sizing and graph warm-up.
+    device = layer.w13_weight.device
+    if device.index in _DEEP_GEMM_DOWN_COMPILED:
+        return
+    rows = 128
+    _deep_gemm_down(
+        a2=torch.zeros((rows, _INTER), dtype=torch.float8_e4m3fn, device=device),
+        a2_scale=torch.ones(
+            (_INTER // 128, rows), dtype=torch.float32, device=device
+        ).t(),
+        w2=layer.w2_weight.data,
+        w2_scale=layer.w2_weight_scale_inv.data,
+        out=torch.empty((rows, _HIDDEN), dtype=torch.bfloat16, device=device),
+        m_indices=torch.zeros((rows,), dtype=torch.int32, device=device),
+    )
+    _DEEP_GEMM_DOWN_COMPILED.add(device.index)
+
+
+# Devices whose DeepGEMM down shape is compiled.
+_DEEP_GEMM_DOWN_COMPILED: set = set()
+
+
+def _deep_gemm_down(*, a2, a2_scale, w2, w2_scale, out, m_indices) -> None:
+    from sglang.srt.layers import deep_gemm_wrapper
+
+    deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_contig(
+        (a2, a2_scale), (w2, w2_scale), out, m_indices
+    )
 
 
 _DIRECT_UPDATE_ERROR = (
@@ -150,9 +205,13 @@ def log_gate(*, layer_id: Optional[int], reason: Optional[str]) -> None:
 
 
 def relayout_w13(layer: FusedMoE) -> None:
-    """Re-lay a checkpoint-layout w13 in place and allocate the kernels' buffers, before KV-cache sizing."""
+    """Re-lay a checkpoint-layout w13 in place; allocate the kernels' buffers and workspace before KV sizing."""
     kernels = _kernels()
     kernels.prepare_buffers(layer.w13_weight.device)
+    layer._routed_moe_prefill = _deep_gemm_ready()
+    if layer._routed_moe_prefill:
+        _prefill_kernels().prepare_workspace(layer.w13_weight.device)
+        _compile_deep_gemm_down(layer)
     if layer._w13_blocked:
         return
     kernels.relayout_w13_(layer.w13_weight.data)
@@ -170,7 +229,7 @@ def restore_w13(layer: FusedMoE) -> None:
 
 @contextlib.contextmanager
 def w13_checkpoint_layout(layer: FusedMoE, param: torch.nn.Parameter, expert_id):
-    """Give experts `expert_id` (int, or None for all) of a blocked w13 the checkpoint layout while the loader writes."""
+    """Give experts `expert_id` (int, or None for all) of a blocked w13 the checkpoint layout while loading."""
     if not (layer._w13_blocked and param is layer.w13_weight):
         yield
         return
@@ -189,7 +248,7 @@ def forward(
     layer: FusedMoE, hidden_states: torch.Tensor, topk_output: StandardTopKOutput
 ) -> torch.Tensor:
     kernels = _kernels()
-    return kernels.routed_moe_fp8_sm90(
+    args = dict(
         x=hidden_states,
         topk_ids=topk_output.topk_ids,
         topk_weights=topk_output.topk_weights,
@@ -198,3 +257,8 @@ def forward(
         w2=layer.w2_weight.data,
         w2_scale=layer.w2_weight_scale_inv.data,
     )
+    if layer._routed_moe_prefill and hidden_states.shape[0] >= PREFILL_MIN_M:
+        return _prefill_kernels().routed_moe_fp8_prefill_sm90(
+            **args, down_gemm=_deep_gemm_down
+        )
+    return kernels.routed_moe_fp8_sm90(**args)

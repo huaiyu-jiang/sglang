@@ -745,6 +745,8 @@ class FusedMoE(torch.nn.Module):
         self._dwdp_bound = False
         # Whether w13 holds the SM90 fused routed-expert block layout (see routed_moe_fp8_sm90).
         self._w13_blocked = False
+        # Whether a blocked layer sends M >= 1024 rows to the prefill kernels (needs DeepGEMM).
+        self._routed_moe_prefill = False
         # Read by online weight updates; set while load_format="direct" cannot write w13 correctly.
         self._direct_weight_update_error: Optional[str] = None
 
