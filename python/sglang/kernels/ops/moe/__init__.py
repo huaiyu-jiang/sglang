@@ -11,6 +11,7 @@ from sglang.kernels.spec import (
     CUDA_OR_HIP,
     CUDA_SM10X,
     CUDA_SM12X,
+    CUDA_SM90_ONLY,
     CUDA_SM90_PLUS,
     CUDA_SM100_PLUS,
     HIP_ONLY,
@@ -44,6 +45,11 @@ _register_op(
     KernelBackend.TRITON,
     module="ep_moe_kernels",
     capabilities=CUDA_OR_HIP,
+)
+_register_op(
+    "moe.routed_moe_fp8_sm90",
+    KernelBackend.TRITON,
+    capabilities=CUDA_SM90_ONLY,
 )
 _register_op(
     "moe.shared_expert_gate",

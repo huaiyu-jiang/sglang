@@ -34,7 +34,12 @@ from sglang.srt.layers.amx_utils import (
     _amx_process_weight_after_loading,
 )
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
-from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
+from sglang.srt.layers.moe import (
+    MoeRunner,
+    MoeRunnerBackend,
+    MoeRunnerConfig,
+    routed_moe_fp8_sm90,
+)
 from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
     FlashInferTrtllmFp8MoeQuantInfo,
@@ -1861,6 +1866,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         self._moe_runner_backend = None
         # The configured MoE runner of the layer this method is built for.
         self._configured_runner_backend = get_moe_runner_backend()
+        # Decided once when the weights are first processed; see routed_moe_fp8_sm90.
+        self.use_routed_moe_fp8_sm90: Optional[bool] = None
         # lora_marlin: the LoRA MoE runner serves the experts W8A16 from Marlin tiles.
         self.use_marlin = (
             self._configured_runner_backend.is_lora_marlin()
@@ -2840,6 +2847,44 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         weight_shape=weight.shape[-2:],
                         grouped_moe=True,
                     )
+                self._maybe_relayout_for_routed_moe_sm90(layer)
+
+    def _maybe_relayout_for_routed_moe_sm90(self, layer: Module) -> None:
+        if self.use_routed_moe_fp8_sm90 is None:
+            reason = (
+                "the MoE runner is borrowed"
+                if not self._owns_moe_runner
+                else routed_moe_fp8_sm90.unsupported_reason(
+                    layer=layer,
+                    runner_config=self.moe_runner_config,
+                    runner_backend_is_auto=self._configured_runner_backend.is_auto(),
+                    resolved_runner_is_triton=self.runner.runner_backend.is_triton(),
+                    plain_block_fp8=self._is_plain_block_fp8(),
+                )
+            )
+            routed_moe_fp8_sm90.log_gate(
+                layer_id=self.moe_runner_config.layer_id
+                if self._owns_moe_runner
+                else None,
+                reason=reason,
+            )
+            self.use_routed_moe_fp8_sm90 = reason is None
+        if self.use_routed_moe_fp8_sm90:
+            routed_moe_fp8_sm90.relayout_w13(layer)
+
+    def _is_plain_block_fp8(self) -> bool:
+        return (
+            self.block_quant
+            and list(self.weight_block_size) == [128, 128]
+            and self.w2_weight_block_size is None
+            and self.quant_config.is_checkpoint_fp8_serialized
+            and not (
+                self.use_mxfp8
+                or self.is_fp4_expert
+                or self.use_marlin
+                or self.with_bias
+            )
+        )
 
     def _convert_mxfp8_moe_to_block_fp8(self, layer: Module) -> None:
         from sglang.srt.layers.quantization.mxfp8_block_convert import (
@@ -2874,6 +2919,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         return bool(self.use_mxfp8 and not (_is_hip or _is_xpu or mega) and dg)
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if self.use_routed_moe_fp8_sm90:
+            routed_moe_fp8_sm90.restore_w13(layer)
         if not self._stages_deepgemm_scales():
             return
         for p in ("w13", "w2"):
@@ -3728,6 +3775,14 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         x = dispatch_output.hidden_states
         moe_runner_config = self.moe_runner_config
+
+        if self.use_routed_moe_fp8_sm90:
+            # The layer's w13 is in the block layout; no other path can read it.
+            return StandardCombineInput(
+                hidden_states=routed_moe_fp8_sm90.forward(
+                    layer, x, dispatch_output.topk_output
+                )
+            )
 
         if _is_npu and self.is_fp4_expert:
             from sglang.srt.hardware_backend.npu.quantization.moe_utils import (

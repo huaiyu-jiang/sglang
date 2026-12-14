@@ -33,6 +33,7 @@ from sglang.srt.layers.moe.kt_ep_wrapper import (
     KTEPWrapperMethod,
     create_kt_config_from_server_args,
 )
+from sglang.srt.layers.moe.routed_moe_fp8_sm90 import w13_checkpoint_layout
 from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
 from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatcher
 from sglang.srt.layers.moe.token_dispatcher.base import BaseDispatcher
@@ -742,6 +743,10 @@ class FusedMoE(torch.nn.Module):
         self.meta_overlap_args: Optional[dict] = None
 
         self._dwdp_bound = False
+        # Whether w13 holds the SM90 fused routed-expert block layout (see routed_moe_fp8_sm90).
+        self._w13_blocked = False
+        # Read by online weight updates; set while load_format="direct" cannot write w13 correctly.
+        self._direct_weight_update_error: Optional[str] = None
 
         self.runner = self.quant_method.runner
 
@@ -1305,13 +1310,14 @@ class FusedMoE(torch.nn.Module):
             return
 
         for local_expert_id in self._weight_loader_expert_ids(param, expert_id):
-            self._weight_loader_impl(
-                param=param,
-                loaded_weight=loaded_weight,
-                weight_name=weight_name,
-                shard_id=shard_id,
-                expert_id=local_expert_id,
-            )
+            with w13_checkpoint_layout(self, param, local_expert_id):
+                self._weight_loader_impl(
+                    param=param,
+                    loaded_weight=loaded_weight,
+                    weight_name=weight_name,
+                    shard_id=shard_id,
+                    expert_id=local_expert_id,
+                )
 
     def _weight_loader_expert_ids(self, param: torch.nn.Parameter, expert_id: int):
         """Resolve destinations before online loaders allocate a source tensor."""
@@ -1676,6 +1682,21 @@ class FusedMoE(torch.nn.Module):
             )
 
     def weight_loader_fused(
+        self,
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        weight_name: str,
+        shard_id: str,
+    ) -> None:
+        with w13_checkpoint_layout(self, param, None):
+            self._weight_loader_fused_impl(
+                param=param,
+                loaded_weight=loaded_weight,
+                weight_name=weight_name,
+                shard_id=shard_id,
+            )
+
+    def _weight_loader_fused_impl(
         self,
         param: torch.nn.Parameter,
         loaded_weight: torch.Tensor,
