@@ -173,7 +173,9 @@ class MistralLarge5WeightMapper:
     def map(self, name: str, tensor: torch.Tensor) -> list[tuple[str, torch.Tensor]]:
         if name.endswith(_QSCALE):
             module = name.removesuffix(_QSCALE)
-            if self._map_name(module + ".weight") is None:
+            mapped = self._map_name(module + ".weight")
+            # Without MXFP8 GEMMs (Hopper) the BF16 weight is used as stored.
+            if mapped is None or not self._is_mxfp8(mapped):
                 return []
             return self._pair_mxfp8(module, "scale", tensor)
         mapped = self._map_name(name)

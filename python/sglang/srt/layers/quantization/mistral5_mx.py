@@ -13,11 +13,12 @@
 """Mistral 5 checkpoint quantization: MXFP4 routed experts and MXFP8 trunk.
 
 The routed experts are packed MXFP4 (E2M1 pairs in uint8, UE8M0 block-32
-scales) served by FlashInfer's CuTe-DSL MoE in W4A8 mode: MXFP8 activations,
-the soft-clamped squared ReLU fused into the GEMM1 epilogue. The trunk modules
-listed in ``mxfp8_modules`` are MXFP8 linears: the checkpoint stores them as
+scales). On Blackwell they run on FlashInfer's CuTe-DSL MoE in W4A8 mode: MXFP8
+activations, the soft-clamped squared ReLU fused into the GEMM1 epilogue. On
+Hopper they run on Marlin as W4A16. The trunk modules listed in
+``mxfp8_modules`` are MXFP8 linears on Blackwell: the checkpoint stores them as
 BF16 weights with power-of-two block-32 scales, quantized to E4M3 at load.
-Every other module is BF16.
+Hopper has no MXFP8 GEMM, so there they stay BF16. Every other module is BF16.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ from sglang.srt.layers.quantization.base_config import (
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.runtime_context import get_platform
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -53,6 +55,8 @@ class Mistral5MxConfig(QuantizationConfig):
     def __init__(self, mxfp8_modules: List[str]) -> None:
         super().__init__()
         self.mxfp8_modules = frozenset(mxfp8_modules)
+        # Hopper serves the experts on Marlin and the MXFP8 trunk in BF16.
+        self.is_hopper = get_platform().is_sm90
         self.mxfp8_config = Fp8Config(
             is_checkpoint_fp8_serialized=True, use_mxfp8=True, scale_fmt="ue8m0"
         )
@@ -67,7 +71,7 @@ class Mistral5MxConfig(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 100
+        return 90
 
     @staticmethod
     def get_config_filenames() -> List[str]:
@@ -78,6 +82,8 @@ class Mistral5MxConfig(QuantizationConfig):
         return cls(mxfp8_modules=config.get("mxfp8_modules", []))
 
     def is_mxfp8_module(self, prefix: str) -> bool:
+        if self.is_hopper:
+            return False
         if prefix in self.mxfp8_modules:
             return True
         # q/k/v are listed one by one and quantized together.
@@ -97,6 +103,8 @@ class Mistral5MxConfig(QuantizationConfig):
                 return Fp8LinearMethod(self.mxfp8_config)
             return UnquantizedLinearMethod()
         if isinstance(layer, FusedMoE):
+            if self.is_hopper:
+                return Mxfp4MarlinMoEMethod()
             return Mxfp4W4A8CuteDslMoEMethod()
         return None
 
@@ -121,6 +129,44 @@ def _mma_layout_scale(scale: torch.Tensor, *, cols: int) -> Parameter:
     return Parameter(mma, requires_grad=False)
 
 
+def _create_mxfp4_expert_weights(
+    layer: Module,
+    num_experts: int,
+    hidden_size: int,
+    intermediate_size_per_partition: int,
+    **extra_weight_attrs,
+) -> None:
+    """Packed [E, rows, cols / 2] E2M1 weights and [E, rows, cols / 32] UE8M0
+    scales, both uint8, for the non-gated w13 (up) and w2 (down)."""
+    if hidden_size % _MX_BLOCK or intermediate_size_per_partition % _MX_BLOCK:
+        raise ValueError(
+            f"MXFP4 experts need hidden ({hidden_size}) and per-rank "
+            f"intermediate ({intermediate_size_per_partition}) sizes that are "
+            f"multiples of {_MX_BLOCK}."
+        )
+    extra_weight_attrs.pop("with_bias", None)
+    shapes = {
+        "w13": (num_experts, intermediate_size_per_partition, hidden_size),
+        "w2": (num_experts, hidden_size, intermediate_size_per_partition),
+    }
+    for name, (experts, rows, cols) in shapes.items():
+        weight = Parameter(
+            torch.zeros(experts, rows, cols // 2, dtype=torch.uint8),
+            requires_grad=False,
+        )
+        layer.register_parameter(f"{name}_weight", weight)
+        set_weight_attrs(weight, extra_weight_attrs)
+        scale = Parameter(
+            torch.full(
+                (experts, rows, cols // _MX_BLOCK), _UE8M0_ONE, dtype=torch.uint8
+            ),
+            requires_grad=False,
+        )
+        layer.register_parameter(f"{name}_weight_scale", scale)
+        set_weight_attrs(scale, extra_weight_attrs)
+        scale.quant_method = "group"
+
+
 class Mxfp4W4A8CuteDslMoEMethod(FusedMoEMethodBase):
     """Packed MXFP4 experts on ``--moe-runner-backend flashinfer_cutedsl``
     (FlashInfer ``quant_mode="w4a8"``), non-gated only."""
@@ -134,33 +180,13 @@ class Mxfp4W4A8CuteDslMoEMethod(FusedMoEMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
-        if hidden_size % _MX_BLOCK or intermediate_size_per_partition % _MX_BLOCK:
-            raise ValueError(
-                f"MXFP4 experts need hidden ({hidden_size}) and per-rank "
-                f"intermediate ({intermediate_size_per_partition}) sizes that are "
-                f"multiples of {_MX_BLOCK}."
-            )
-        extra_weight_attrs.pop("with_bias", None)
-        shapes = {
-            "w13": (num_experts, intermediate_size_per_partition, hidden_size),
-            "w2": (num_experts, hidden_size, intermediate_size_per_partition),
-        }
-        for name, (experts, rows, cols) in shapes.items():
-            weight = Parameter(
-                torch.zeros(experts, rows, cols // 2, dtype=torch.uint8),
-                requires_grad=False,
-            )
-            layer.register_parameter(f"{name}_weight", weight)
-            set_weight_attrs(weight, extra_weight_attrs)
-            scale = Parameter(
-                torch.full(
-                    (experts, rows, cols // _MX_BLOCK), _UE8M0_ONE, dtype=torch.uint8
-                ),
-                requires_grad=False,
-            )
-            layer.register_parameter(f"{name}_weight_scale", scale)
-            set_weight_attrs(scale, extra_weight_attrs)
-            scale.quant_method = "group"
+        _create_mxfp4_expert_weights(
+            layer,
+            num_experts,
+            hidden_size,
+            intermediate_size_per_partition,
+            **extra_weight_attrs,
+        )
 
     def process_weights_after_loading(self, layer: Module) -> None:
         layer.w13_weight_scale = _mma_layout_scale(
@@ -215,3 +241,61 @@ class Mxfp4W4A8CuteDslMoEMethod(FusedMoEMethodBase):
             quant_mode="w4a8",
         )
         return self.runner.run(dispatch_output, quant_info)
+
+
+class Mxfp4MarlinMoEMethod(FusedMoEMethodBase):
+    """Packed MXFP4 experts on ``--moe-runner-backend marlin`` (W4A16, BF16
+    activations) for Hopper, non-gated only."""
+
+    def create_weights(
+        self,
+        layer: Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ):
+        _create_mxfp4_expert_weights(
+            layer,
+            num_experts,
+            hidden_size,
+            intermediate_size_per_partition,
+            **extra_weight_attrs,
+        )
+
+    def process_weights_after_loading(self, layer: Module) -> None:
+        from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+            prepare_moe_mxfp4_layer_for_marlin,
+        )
+
+        prepare_moe_mxfp4_layer_for_marlin(layer)
+
+    def create_moe_runner(
+        self, layer: Module, moe_runner_config: MoeRunnerConfig
+    ) -> None:
+        if not get_moe_runner_backend().is_marlin():
+            raise NotImplementedError(
+                "MXFP4 experts on Hopper need --moe-runner-backend marlin "
+                "(and --speculative-moe-runner-backend marlin for MTP)."
+            )
+        if moe_runner_config.is_gated:
+            raise NotImplementedError(
+                "MXFP4 Marlin experts support non-gated activations only, got "
+                f"{moe_runner_config.activation!r}."
+            )
+        if not get_moe_a2a_backend().is_none():
+            raise NotImplementedError(
+                "MXFP4 Marlin experts need --moe-a2a-backend none."
+            )
+        self.moe_runner_config = moe_runner_config
+        self.runner = MoeRunner(MoeRunnerBackend.MARLIN, moe_runner_config)
+
+    def apply(
+        self, layer: Module, dispatch_output: StandardDispatchOutput
+    ) -> CombineInput:
+        from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
+            build_marlin_moe_quant_info,
+        )
+
+        return self.runner.run(dispatch_output, build_marlin_moe_quant_info(layer))

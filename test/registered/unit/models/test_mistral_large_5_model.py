@@ -26,6 +26,7 @@ from sglang.srt.models.mistral_large_5 import (  # noqa: E402
     MistralLarge5WeightMapper,
     gdp_fused_weights,
 )
+from sglang.srt.runtime_context import override_platform  # noqa: E402
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
@@ -203,8 +204,11 @@ def _load(params=PARAMS, checkpoint=CHECKPOINT) -> MistralLarge5Config:
         return load_mistral_config(path)
 
 
-def _map_all(config: MistralLarge5Config, *, mtp: bool, checkpoint=CHECKPOINT):
-    quant = Mistral5MxConfig.from_config(config.quantization_config)
+def _map_all(
+    config: MistralLarge5Config, *, mtp: bool, checkpoint=CHECKPOINT, hopper=False
+):
+    with override_platform(is_sm90=hopper):
+        quant = Mistral5MxConfig.from_config(config.quantization_config)
     mapper = MistralLarge5WeightMapper(config.text_config, quant, mtp=mtp)
     out = []
     # quantize_mxfp8 runs on the GPU; the pairing, not the cast, is under test.
@@ -364,6 +368,22 @@ class TestWeightMapper(CustomTestCase):
         self.assertEqual(len(scaled), qscales)
         # The draft's sparse attention runs its own indexer.
         self.assertIn("mtp.block.self_attn.indexer.wq_b.weight", draft)
+
+    def test_hopper_keeps_the_mxfp8_trunk_in_bf16(self):
+        # Hopper has no MXFP8 GEMM: the qscale_weight tensors are dropped and
+        # their BF16 weights load unquantized, so nothing is left pending.
+        config = _load()
+        for mtp in (False, True):
+            names, mapper = _map_all(config, mtp=mtp, hopper=True)
+            mapper.finish()
+            self.assertFalse(
+                [
+                    n
+                    for n in names
+                    if n.endswith(".weight_scale") and ".experts." not in n
+                ]
+            )
+            self.assertEqual(len(names), len(set(names)))
 
     def test_missing_or_unknown_tensors_fail_loudly(self):
         config = _load()

@@ -40,6 +40,7 @@ from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     _check_clamped_relu2_backend,
     route_logit_space,
 )
+from sglang.srt.runtime_context import override_platform  # noqa: E402
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
@@ -69,8 +70,10 @@ class TestExpertActivation(CustomTestCase):
 
     def test_only_runners_with_the_soft_clamp_are_accepted(self):
         _check_backend(MoeRunnerBackend.FLASHINFER_CUTEDSL)
+        # Marlin serves the MXFP4 experts on Hopper.
+        _check_backend(MoeRunnerBackend.MARLIN)
         # These would run a plain squared ReLU.
-        for backend in (MoeRunnerBackend.MARLIN, MoeRunnerBackend.FLASHINFER_TRTLLM):
+        for backend in (MoeRunnerBackend.FLASHINFER_TRTLLM, MoeRunnerBackend.DEEP_GEMM):
             with self.assertRaises(ValueError):
                 _check_backend(backend)
 
@@ -350,6 +353,7 @@ class TestLaunchDefaults(CustomTestCase):
         model_type="nemotron4_text",
         nextn=2,
         env=None,
+        hopper=False,
         **flags,
     ):
         model_config = SimpleNamespace(
@@ -364,6 +368,7 @@ class TestLaunchDefaults(CustomTestCase):
         declared = {}
         environ = {} if env is None else {_PER_TOKEN: env}
         with (
+            override_platform(is_sm90=hopper),
             patch.dict(os.environ, environ, clear=False),
             patch.object(
                 nemotron_shortcut_hook,
@@ -410,6 +415,20 @@ class TestLaunchDefaults(CustomTestCase):
             ),
             (2, 1, 3),
         )
+
+    def test_mistral_large_5_runs_its_experts_on_marlin_on_hopper(self):
+        declared, _ = self._apply(
+            ckpt_quant="mistral5_mx",
+            model_type="mistral_large_5_text",
+            nextn=3,
+            speculative_algorithm="EAGLE",
+            hopper=True,
+        )
+        self.assertEqual(declared["moe_runner_backend"], "marlin")
+        self.assertEqual(declared["speculative_moe_runner_backend"], "marlin")
+        # Only Mistral 5 has the Hopper MXFP4 path; NVFP4 keeps CuTe-DSL.
+        declared, _ = self._apply(hopper=True)
+        self.assertEqual(declared["moe_runner_backend"], "flashinfer_cutedsl")
 
     def test_explicit_flags_and_other_models_are_left_alone(self):
         declared, _ = self._apply(

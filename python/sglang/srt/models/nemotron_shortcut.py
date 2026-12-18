@@ -466,9 +466,10 @@ _ROUTE_BY_BIAS_SPACE = {"logit": route_logit_space, "score": route_score_space}
 
 def _check_clamped_relu2_backend() -> None:
     """The experts' soft-clamped squared ReLU runs on FlashInfer's CuTe-DSL
-    NVFP4 / MXFP8 MoE and on Triton (BF16 experts, as in the MTP head)."""
+    NVFP4 / MXFP8 MoE, on Marlin (MXFP4 experts on Hopper) and on Triton (BF16
+    experts, as in the MTP head)."""
     backend = get_moe_runner_backend()
-    if backend.is_flashinfer_cutedsl() or backend.is_triton():
+    if backend.is_flashinfer_cutedsl() or backend.is_marlin() or backend.is_triton():
         return
     raise ValueError(
         "Nemotron Shortcut experts use a soft-clamped squared ReLU; launch with "

@@ -8,6 +8,7 @@ from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.mistral_large_5 import MISTRAL_LARGE_5_TEXT_MODEL_TYPE
 from sglang.srt.configs.nemotron_shortcut import TEXT_MODEL_TYPE
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -34,11 +35,10 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
             defaults["quantization"] = quantization
     moe_runner_backend = cfg.moe_runner_backend
     if moe_runner_backend == "auto":
-        # The experts' soft-clamped squared ReLU runs on CuTe-DSL (quantized) or
-        # Triton (BF16); auto would pick flashinfer_trtllm, which lacks it.
-        moe_runner_backend = (
-            "flashinfer_cutedsl" if quantization in _CUTEDSL_QUANTIZATIONS else "triton"
-        )
+        # The experts' soft-clamped squared ReLU runs on CuTe-DSL (quantized),
+        # Marlin (Mistral 5 MXFP4 on Hopper) or Triton (BF16); auto would pick
+        # flashinfer_trtllm, which lacks it.
+        moe_runner_backend = _default_moe_runner_backend(quantization)
         defaults["moe_runner_backend"] = moe_runner_backend
     if is_mistral_large_5:
         defaults.update(_mistral_large_5_defaults(cfg, text_config))
@@ -50,6 +50,14 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
         declare_resolution(server_args, "nemotron_shortcut_launch_defaults", **defaults)
         logger.info("Nemotron Shortcut launch defaults: %s", defaults)
     _default_per_token_activation(moe_runner_backend, quantization)
+
+
+def _default_moe_runner_backend(quantization) -> str:
+    if quantization == "mistral5_mx" and get_platform().is_sm90:
+        return "marlin"
+    if quantization in _CUTEDSL_QUANTIZATIONS:
+        return "flashinfer_cutedsl"
+    return "triton"
 
 
 def _mistral_large_5_defaults(cfg: Any, text_config: Any) -> dict:
@@ -86,7 +94,9 @@ def _mtp_defaults(cfg: Any, text_config: Any, *, is_mistral_large_5: bool) -> di
         defaults["speculative_draft_model_path"] = cfg.model_path
     if cfg.speculative_moe_runner_backend is None:
         defaults["speculative_moe_runner_backend"] = (
-            "flashinfer_cutedsl" if is_mistral_large_5 else "triton"
+            _default_moe_runner_backend("mistral5_mx")
+            if is_mistral_large_5
+            else "triton"
         )
     if (
         cfg.speculative_num_steps is None
