@@ -33,6 +33,7 @@ from sglang.srt.layers.moe.utils import MoeA2ABackend  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutGDPMixer,
     NemotronShortcutWideResidualConnection,
+    NemotronShortcutWideResidualRead,
     _check_parallel_layout,
     _fp8_linear_scale_name,
     gdp_in_proj_blocks,
@@ -288,6 +289,29 @@ class TestParallelLayout(CustomTestCase):
                     self._check(parallel, a2a)
 
 
+class TestWideResidualCoefficients(CustomTestCase):
+    def test_cached_coefficients_do_not_require_grad(self):
+        """Coefficients cached from the fp32 logits must not require grad: a cached
+        read factor that does makes torch.matmul skip folding the read into one
+        gemv, which doubled the read's time and slowed decode at batch >= 128."""
+        config = SimpleNamespace(
+            wide_residual_num_streams=3, wide_residual_retention_max_forget=0.5
+        )
+        connection = NemotronShortcutWideResidualConnection(config)
+        read = NemotronShortcutWideResidualRead(config)
+        for module in (connection, read):
+            for param in module.parameters():
+                torch.nn.init.zeros_(param)
+            module.cache_coefficients(torch.bfloat16)
+        cached = (
+            connection.read_factors,
+            connection.write_factors,
+            connection.retention,
+            read.factors,
+        )
+        self.assertFalse(any(t.requires_grad for t in cached))
+
+
 class TestIdleRank(CustomTestCase):
     def test_wide_residual_takes_zero_rows(self):
         # An idle attention-DP rank runs the layers on zero tokens to join the
@@ -298,6 +322,7 @@ class TestIdleRank(CustomTestCase):
         connection = NemotronShortcutWideResidualConnection(config)
         for param in connection.parameters():
             torch.nn.init.zeros_(param)
+        connection.cache_coefficients(torch.float32)
         streams = torch.zeros(0, 3 * 8)
         self.assertEqual(connection.read(streams).shape, (0, 8))
         update = torch.zeros(0, 8)

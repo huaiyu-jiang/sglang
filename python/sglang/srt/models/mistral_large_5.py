@@ -407,6 +407,10 @@ class MistralLarge5ForConditionalGeneration(nn.Module):
                 if name.startswith("vision.")
             },
         )
+        self.post_load_weights()
+
+    def post_load_weights(self) -> None:
+        self.model.language_model.cache_wide_residual_coefficients()
 
 
 def _load_mistral_large_5_weights(

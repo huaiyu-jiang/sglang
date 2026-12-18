@@ -114,10 +114,17 @@ class NemotronShortcutWideResidualRead(nn.Module):
         self.logit = nn.Parameter(torch.empty(self.num_streams, dtype=torch.float32))
         # Branches run in the model dtype also when the streams are FP32.
         self.out_dtype = torch.get_default_dtype()
+        # sigmoid(logit) in the streams' dtype, set by cache_coefficients.
+        self.factors: Optional[torch.Tensor] = None
+
+    # Without no_grad the cache inherits requires_grad from the logit, and
+    # torch.matmul then stops folding the read into one gemv (2x slower).
+    @torch.no_grad()
+    def cache_coefficients(self, streams_dtype: torch.dtype) -> None:
+        self.factors = torch.sigmoid(self.logit).to(streams_dtype)
 
     def forward(self, streams: torch.Tensor) -> torch.Tensor:
-        factors = torch.sigmoid(self.logit).to(streams.dtype)
-        read = torch.matmul(factors, _split_streams(streams, self.num_streams))
+        read = torch.matmul(self.factors, _split_streams(streams, self.num_streams))
         return read.to(self.out_dtype)
 
 
@@ -133,19 +140,30 @@ class NemotronShortcutWideResidualConnection(nn.Module):
         self.write_logit = nn.Parameter(torch.empty(shape, dtype=torch.float32))
         self.retention_logit = nn.Parameter(torch.empty(shape, dtype=torch.float32))
         self.out_dtype = torch.get_default_dtype()
+        # Per-stream coefficients in the streams' dtype, set by cache_coefficients.
+        self.read_factors: Optional[torch.Tensor] = None
+        self.write_factors: Optional[torch.Tensor] = None
+        self.retention: Optional[torch.Tensor] = None
+
+    @torch.no_grad()
+    def cache_coefficients(self, streams_dtype: torch.dtype) -> None:
+        self.read_factors = torch.sigmoid(self.read_logit).to(streams_dtype)
+        self.write_factors = (
+            (2.0 * torch.sigmoid(self.write_logit)).to(streams_dtype).view(1, -1, 1)
+        )
+        retention = 1.0 - self.max_forget * torch.sigmoid(-self.retention_logit)
+        self.retention = retention.to(streams_dtype).view(1, -1, 1)
 
     def read(self, streams: torch.Tensor) -> torch.Tensor:
-        factors = torch.sigmoid(self.read_logit).to(streams.dtype)
-        read = torch.matmul(factors, _split_streams(streams, self.num_streams))
+        read = torch.matmul(
+            self.read_factors, _split_streams(streams, self.num_streams)
+        )
         return read.to(self.out_dtype)
 
     def write(self, streams: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
-        split = _split_streams(streams, self.num_streams)
-        write = (2.0 * torch.sigmoid(self.write_logit)).to(streams.dtype)
-        retention = 1.0 - self.max_forget * torch.sigmoid(-self.retention_logit)
-        split = split * retention.to(streams.dtype).view(1, -1, 1)
+        split = _split_streams(streams, self.num_streams) * self.retention
         out = torch.addcmul(
-            split, update.to(streams.dtype).unsqueeze(1), write.view(1, -1, 1)
+            split, update.to(streams.dtype).unsqueeze(1), self.write_factors
         )
         return out.view(streams.shape)
 
@@ -788,6 +806,19 @@ class NemotronShortcutTextModel(nn.Module):
     def get_input_embeddings(self) -> VocabParallelEmbedding:
         return self.embed_tokens
 
+    def cache_wide_residual_coefficients(self) -> None:
+        """Derive the wide-residual coefficients from their loaded logits once,
+        instead of per forward; rerun after every weight load."""
+        for module in self.modules():
+            if isinstance(
+                module,
+                (
+                    NemotronShortcutWideResidualRead,
+                    NemotronShortcutWideResidualConnection,
+                ),
+            ):
+                module.cache_coefficients(self.residual_dtype)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -938,6 +969,10 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
                 name for name in params_dict if name.startswith("model.vision_tower.")
             )
         warn_unloaded_params(params_dict, loaded)
+        self.post_load_weights()
+
+    def post_load_weights(self) -> None:
+        self.model.language_model.cache_wide_residual_coefficients()
 
 
 _STACKED_QKV = (
