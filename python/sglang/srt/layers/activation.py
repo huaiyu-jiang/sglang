@@ -33,7 +33,12 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     check_cuda_graph_backend,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel, publish_role
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_parallel,
+    get_platform,
+    publish_role,
+)
 from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cuda,
@@ -357,6 +362,27 @@ class ReLU2(BaseFusedOp):
     def forward_hip(self, x: torch.Tensor) -> torch.Tensor:
         # The JIT relu2 kernel is CUDA-only and not imported on ROCm.
         return self.forward_native(x)
+
+
+def clamped_relu2(x: torch.Tensor, clamp_value: float) -> torch.Tensor:
+    """Soft-clamped squared ReLU, relu(c * tanh(x / c))^2, with the soft clamp
+    taken in FP32 as in the reference. On Hopper a bf16 tensor with c = 16 runs
+    as one Triton launch, bit-exact to the eager ops below."""
+    if (
+        clamp_value == 16.0
+        and x.dtype == torch.bfloat16
+        and x.is_cuda
+        and x.is_contiguous()
+        and get_platform().is_sm90
+        and not torch.compiler.is_compiling()
+    ):
+        from sglang.kernels.ops.activation.mistral5_clamped_relu2 import (
+            clamped_relu2 as clamped_relu2_sm90,
+        )
+
+        return clamped_relu2_sm90(x, clamp_value)
+    x = (clamp_value * torch.tanh(x.float() / clamp_value)).to(x.dtype)
+    return torch.square(F.relu(x))
 
 
 class QuickGELU(BaseFusedOp):

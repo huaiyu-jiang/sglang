@@ -201,6 +201,14 @@ for _fn in (
     )
 del _fn
 
+# Triton: Mistral 5 soft-clamped squared ReLU, bf16, c = 16.
+register_op(
+    "activation.clamped_relu2",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_ONLY,
+    module="mistral5_clamped_relu2",
+)
+
 register_op(
     "activation.silu_and_mul_with_fp32_gate",
     KernelBackend.JIT,
