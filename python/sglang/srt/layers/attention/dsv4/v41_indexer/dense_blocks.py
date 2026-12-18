@@ -116,13 +116,13 @@ class DenseBlocksBackend:
             candidate_width = published.blocks.shape[1] * self.block_size
             context_width = max(inputs.seq_lens_cpu, default=0) // inputs.compress_ratio
             compact = 2 * candidate_width <= context_width
-            if (
-                not compact
-                or published.blocks.shape[0] * candidate_width
-                <= _MAX_COMPACT_PREFILL_KEYS
-            ):
-                self._sm90_consume_prefill(inputs, published, compact=compact)
-                return
+            fits = (
+                published.blocks.shape[0] * candidate_width <= _MAX_COMPACT_PREFILL_KEYS
+            )
+            # Past the compact key bound, score the full width and gather the
+            # candidate columns: the per-request torch loop is host-bound.
+            self._sm90_consume_prefill(inputs, published, compact=compact and fits)
+            return
         self._torch_consume_prefill(inputs, published)
 
     def publish_decode(self, inputs: DecodeInputs):

@@ -505,10 +505,11 @@ class TestDensePrefillIndexer(CustomTestCase):
 
     @unittest.skipUnless(torch.cuda.is_available() and is_hopper(), "Hopper scores")
     def test_hopper_consumer_selects_published_blocks(self):
-        # Cover the all-block, wide-candidate and physically compact paths.
+        # Cover the all-block, wide-candidate and physically compact paths, and a
+        # compact batch past the key bound, which must stay on the wide DeepGEMM path.
         # An invalid trailing candidate or wrong request offset must never be selected.
-        for context in (16, 25, 65):
-            with self.subTest(context=context):
+        for context, key_bound in ((16, None), (25, None), (65, None), (65, 0)):
+            with self.subTest(context=context, key_bound=key_bound):
                 cases = [(2, 3), (2, context)]
                 source = make_inputs(cases)
                 consumer = make_inputs(cases, seed=29)
@@ -569,10 +570,23 @@ class TestDensePrefillIndexer(CustomTestCase):
                     torch.where(raw >= 0, raw + data.request_starts[:, None], -1),
                     dense_scores(source),
                 )
-                with patch.object(
-                    scoring,
-                    "index_q_and_weights",
-                    return_value=(*consumer["q"], consumer["weights"]),
+                bound = (
+                    dense_blocks._MAX_COMPACT_PREFILL_KEYS
+                    if key_bound is None
+                    else key_bound
+                )
+                with (
+                    patch.object(
+                        scoring,
+                        "index_q_and_weights",
+                        return_value=(*consumer["q"], consumer["weights"]),
+                    ),
+                    patch.object(dense_blocks, "_MAX_COMPACT_PREFILL_KEYS", bound),
+                    patch.object(
+                        backend,
+                        "_torch_consume_prefill",
+                        side_effect=AssertionError("torch consumer on Hopper"),
+                    ),
                 ):
                     backend.consume_prefill(inputs, published)
                 scores = dense_scores(consumer)
@@ -585,9 +599,9 @@ class TestDensePrefillIndexer(CustomTestCase):
                     consumer, selected, scores.masked_fill(~member, -torch.inf)
                 )
                 torch.testing.assert_close(inputs.out_page_indices, selected)
+                compact = context >= 32 and key_bound is None
                 self.assertEqual(
-                    gathers,
-                    [3 + context, rows * 16 if context >= 32 else 3 + context],
+                    gathers, [3 + context, rows * 16 if compact else 3 + context]
                 )
 
     @unittest.skipUnless(torch.cuda.is_available() and is_hopper(), "Hopper scores")
