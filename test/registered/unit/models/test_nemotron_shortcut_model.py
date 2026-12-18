@@ -307,7 +307,7 @@ class TestWideResidualCoefficients(CustomTestCase):
             connection.read_factors,
             connection.write_factors,
             connection.retention,
-            read.factors,
+            read.read_factors,
         )
         self.assertFalse(any(t.requires_grad for t in cached))
 

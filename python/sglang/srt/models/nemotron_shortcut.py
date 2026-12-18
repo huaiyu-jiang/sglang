@@ -24,7 +24,7 @@ import functools
 import logging
 from array import array
 from collections.abc import Iterable
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 import torch
 import torch.nn.functional as F
@@ -82,7 +82,7 @@ from sglang.srt.models.nemotron_shortcut_vision import (
     nemotron_shortcut_image_features,
 )
 from sglang.srt.models.pixtral import PixtralHFVisionModel
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -115,16 +115,18 @@ class NemotronShortcutWideResidualRead(nn.Module):
         # Branches run in the model dtype also when the streams are FP32.
         self.out_dtype = torch.get_default_dtype()
         # sigmoid(logit) in the streams' dtype, set by cache_coefficients.
-        self.factors: Optional[torch.Tensor] = None
+        self.read_factors: Optional[torch.Tensor] = None
 
     # Without no_grad the cache inherits requires_grad from the logit, and
     # torch.matmul then stops folding the read into one gemv (2x slower).
     @torch.no_grad()
     def cache_coefficients(self, streams_dtype: torch.dtype) -> None:
-        self.factors = torch.sigmoid(self.logit).to(streams_dtype)
+        self.read_factors = torch.sigmoid(self.logit).to(streams_dtype)
 
-    def forward(self, streams: torch.Tensor) -> torch.Tensor:
-        read = torch.matmul(self.factors, _split_streams(streams, self.num_streams))
+    def read(self, streams: torch.Tensor) -> torch.Tensor:
+        read = torch.matmul(
+            self.read_factors, _split_streams(streams, self.num_streams)
+        )
         return read.to(self.out_dtype)
 
 
@@ -166,6 +168,64 @@ class NemotronShortcutWideResidualConnection(nn.Module):
             split, update.to(streams.dtype).unsqueeze(1), self.write_factors
         )
         return out.view(streams.shape)
+
+
+def _fused_wide_residual_group(
+    config: PretrainedConfig, residual_dtype: torch.dtype
+) -> Optional[Callable]:
+    """The SM90 kernel that runs a whole wide-residual boundary in one launch, or
+    None where it does not apply and the boundaries stay on the eager ops."""
+    # Deterministic inference swaps in batch-invariant matmul and RMSNorm kernels.
+    if (
+        not get_platform().is_sm90
+        or residual_dtype != torch.bfloat16
+        or get_exec().deterministic.enable_deterministic_inference
+    ):
+        return None
+    try:
+        from sglang.kernels.ops.layernorm import mistral5_wide_residual
+    except ImportError:  # no Gluon in the installed Triton
+        return None
+    served_shape = (
+        mistral5_wide_residual.NUM_STREAMS,
+        mistral5_wide_residual.HIDDEN_SIZE,
+    )
+    if (config.wide_residual_num_streams, config.hidden_size) != served_shape:
+        return None
+    return mistral5_wide_residual.wide_residual_group
+
+
+def wide_residual_boundary(
+    streams: torch.Tensor,
+    *,
+    connection: Optional[NemotronShortcutWideResidualConnection],
+    update: Optional[torch.Tensor],
+    update2: Optional[torch.Tensor],
+    reads: tuple,
+    fused_group: Optional[Callable],
+) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    """End one branch and start the next: ``connection`` writes ``update`` (plus
+    ``update2``, the MoE's shared expert output; no write when ``update`` is None),
+    then each ``(reader, norm)`` of ``reads`` reads and normalizes the new streams.
+    ``fused_group`` runs all of it as one launch with the eager ops' numerics."""
+    if fused_group is not None:
+        write = update is not None
+        return fused_group(
+            streams=streams,
+            update=update,
+            update2=update2,
+            retention=connection.retention if write else None,
+            write_factors=connection.write_factors if write else None,
+            read_factors=[reader.read_factors for reader, _ in reads],
+            norm_weights=[norm.weight for _, norm in reads],
+            # Every trunk RMSNorm is built with config.rms_norm_eps.
+            eps=reads[0][1].variance_epsilon,
+        )
+    if update is not None:
+        if update2 is not None:
+            update = update + update2
+        streams = connection.write(streams, update)
+    return streams, [norm(reader.read(streams)) for reader, norm in reads]
 
 
 # ---------------------------------------------------------------------------
@@ -586,6 +646,17 @@ class NemotronShortcutMoE(nn.Module):
         shared_input: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        out, shared = self.forward_unsummed(routed_input, shared_input, forward_batch)
+        return out if shared is None else out + shared
+
+    def forward_unsummed(
+        self,
+        routed_input: torch.Tensor,
+        shared_input: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """The routed and the shared expert outputs, for the caller to add; under
+        attention DP they are added before the scatter and the second is None."""
         if not self.gather_tokens:
             return self._forward(routed_input, shared_input)
         same_input = shared_input is routed_input
@@ -595,14 +666,16 @@ class NemotronShortcutMoE(nn.Module):
             if same_input
             else _gather_dp_tokens(shared_input, forward_batch)
         )
-        out = self._forward(routed_input, shared_input)
+        out, shared = self._forward(routed_input, shared_input)
         local = get_local_dp_buffer(get_parallel().tp_group)
-        dp_scatter(local_tokens=local, global_tokens=out, forward_batch=forward_batch)
-        return local
+        dp_scatter(
+            local_tokens=local, global_tokens=out + shared, forward_batch=forward_batch
+        )
+        return local, None
 
     def _forward(
         self, routed_input: torch.Tensor, shared_input: torch.Tensor
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         # Megatron routes in FP32; BF16 operands with FP32 accumulation match it.
         router_logits = torch.mm(
             routed_input, self.gate.weight.t(), out_dtype=torch.float32
@@ -613,7 +686,7 @@ class NemotronShortcutMoE(nn.Module):
         if self.reduce_routed:
             routed = tensor_model_parallel_all_reduce(routed)
         out, _ = self.fc2_latent_proj(self.fc2_norm(routed))
-        return out + self.shared_experts(shared_input)
+        return out, self.shared_experts(shared_input)
 
 
 def _gather_dp_tokens(
@@ -644,7 +717,8 @@ def _build_mixer(config, layer_type, layer_id, quant_config, prefix) -> nn.Modul
 
 
 class NemotronShortcutSingleBranchLayer(nn.Module):
-    """linear_attention and mlp blocks: read, norm, branch, write."""
+    """linear_attention and mlp blocks: branch, write. The read and norm of the
+    branch input run in the previous boundary."""
 
     def __init__(self, config, layer_type, layer_id, quant_config, prefix):
         super().__init__()
@@ -665,17 +739,32 @@ class NemotronShortcutSingleBranchLayer(nn.Module):
                 config, layer_id, quant_config, prefix=add_prefix("mixer", prefix)
             )
 
+    def branch_reads(self) -> tuple:
+        return ((self.residual_connection, self.input_layernorm),)
+
     def forward(
-        self, streams: torch.Tensor, forward_batch: ForwardBatch
-    ) -> torch.Tensor:
-        if forward_batch.forward_mode.is_idle():
-            return streams
-        branch_input = self.input_layernorm(self.residual_connection.read(streams))
-        if self.is_mlp:
-            update = self.mlp(branch_input)
-        else:
-            update = self.mixer(branch_input, forward_batch)
-        return self.residual_connection.write(streams, update)
+        self,
+        streams: torch.Tensor,
+        branch_inputs: list[torch.Tensor],
+        next_reads: tuple,
+        forward_batch: ForwardBatch,
+        fused_group: Optional[Callable],
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        update = None
+        if not forward_batch.forward_mode.is_idle():
+            (branch_input,) = branch_inputs
+            if self.is_mlp:
+                update = self.mlp(branch_input)
+            else:
+                update = self.mixer(branch_input, forward_batch)
+        return wide_residual_boundary(
+            streams,
+            connection=self.residual_connection,
+            update=update,
+            update2=None,
+            reads=next_reads,
+            fused_group=fused_group,
+        )
 
 
 class ShortcutMoELayer(nn.Module):
@@ -703,22 +792,45 @@ class ShortcutMoELayer(nn.Module):
         else:
             self.self_attn = mixer
 
+    def branch_reads(self) -> tuple:
+        return (
+            (self.shortcut_read, self.shortcut_input_layernorm),
+            (self.mixer_residual_connection, self.input_layernorm),
+        )
+
     def forward(
-        self, streams: torch.Tensor, forward_batch: ForwardBatch
-    ) -> torch.Tensor:
-        routed_input = self.shortcut_input_layernorm(self.shortcut_read(streams))
-        mixer_input = self.input_layernorm(self.mixer_residual_connection.read(streams))
+        self,
+        streams: torch.Tensor,
+        branch_inputs: list[torch.Tensor],
+        next_reads: tuple,
+        forward_batch: ForwardBatch,
+        fused_group: Optional[Callable],
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        routed_input, mixer_input = branch_inputs
         mixer = self.mixer if self.uses_gdp else self.self_attn
         # An idle attention-DP rank has no tokens, but joins the MoE gather.
+        update = None
         if not forward_batch.forward_mode.is_idle():
-            streams = self.mixer_residual_connection.write(
-                streams, mixer(mixer_input, forward_batch)
-            )
-        shared_input = self.pre_moe_layernorm(
-            self.moe_residual_connection.read(streams)
+            update = mixer(mixer_input, forward_batch)
+        streams, (shared_input,) = wide_residual_boundary(
+            streams,
+            connection=self.mixer_residual_connection,
+            update=update,
+            update2=None,
+            reads=((self.moe_residual_connection, self.pre_moe_layernorm),),
+            fused_group=fused_group,
         )
-        update = self.moe(routed_input, shared_input, forward_batch)
-        return self.moe_residual_connection.write(streams, update)
+        update, update2 = self.moe.forward_unsummed(
+            routed_input, shared_input, forward_batch
+        )
+        return wide_residual_boundary(
+            streams,
+            connection=self.moe_residual_connection,
+            update=update,
+            update2=update2,
+            reads=next_reads,
+            fused_group=fused_group,
+        )
 
 
 class NemotronShortcutMoEAttentionLayer(nn.Module):
@@ -802,6 +914,9 @@ class NemotronShortcutTextModel(nn.Module):
         self.residual_dtype = (
             torch.float32 if config.residual_in_fp32 else torch.get_default_dtype()
         )
+        self.fused_wide_residual_group = _fused_wide_residual_group(
+            config, self.residual_dtype
+        )
 
     def get_input_embeddings(self) -> VocabParallelEmbedding:
         return self.embed_tokens
@@ -828,9 +943,32 @@ class NemotronShortcutTextModel(nn.Module):
         if input_embeds is None:
             input_embeds = self.embed_tokens(input_ids)
         streams = input_embeds.repeat(1, self.num_streams).to(self.residual_dtype)
-        for layer in self.layers:
-            streams = layer(streams, forward_batch)
-        return self.norm(self.residual_readout(streams))
+        # Dynamo cannot trace the Gluon launch, and compiled RMSNorms run forward_native.
+        fused_group = (
+            None if torch.compiler.is_compiling() else self.fused_wide_residual_group
+        )
+        # Each boundary ends a branch and reads the next branch's inputs.
+        streams, branch_inputs = wide_residual_boundary(
+            streams,
+            connection=None,
+            update=None,
+            update2=None,
+            reads=self.layers[0].branch_reads(),
+            fused_group=fused_group,
+        )
+        for index, layer in enumerate(self.layers):
+            if index + 1 < len(self.layers):
+                next_reads = self.layers[index + 1].branch_reads()
+            else:
+                next_reads = ((self.residual_readout, self.norm),)
+            streams, branch_inputs = layer(
+                streams,
+                branch_inputs=branch_inputs,
+                next_reads=next_reads,
+                forward_batch=forward_batch,
+                fused_group=fused_group,
+            )
+        return branch_inputs[0]
 
 
 class NemotronShortcutModel(nn.Module):

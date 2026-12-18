@@ -1,5 +1,6 @@
 """Mistral 5 on Hopper: packed MXFP4 experts on Marlin (W4A16) with the
-soft-clamped squared ReLU, vs a dequantized BF16 reference."""
+soft-clamped squared ReLU, vs a dequantized BF16 reference; the fused
+wide-residual boundaries vs the eager ops."""
 
 import types
 import unittest
@@ -10,7 +11,7 @@ from torch.nn import Parameter
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=140, stage="base-b", runner_config="1-gpu-large")
 
 E, TOP_K, HIDDEN, INTER, CLAMP, BLOCK = 16, 4, 768, 1024, 16.0, 32
 # E2M1 magnitudes by the low three bits; bit 3 is the sign.
@@ -108,6 +109,137 @@ class TestMxfp4MarlinExperts(CustomTestCase):
                 ref.index_add_(0, tok, (h @ w2_ref[e].T) * weights[tok, slot, None])
             rel = ((out - ref).norm() / ref.norm()).item()
             self.assertLess(rel, 2e-2, f"{tokens} tokens, x scale {x_scale}")
+
+
+# Mistral 5 Flash trunk widths, the only shape the fused boundary kernel serves.
+_WR_CONFIG = types.SimpleNamespace(
+    wide_residual_num_streams=3,
+    wide_residual_retention_max_forget=0.1,
+    hidden_size=5632,
+    rms_norm_eps=1e-5,
+)
+
+
+def _wide_residual_modules():
+    from sglang.srt.layers.layernorm import RMSNorm
+    from sglang.srt.models.nemotron_shortcut import (
+        NemotronShortcutWideResidualConnection,
+        NemotronShortcutWideResidualRead,
+    )
+
+    default_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        connections = [
+            NemotronShortcutWideResidualConnection(_WR_CONFIG).cuda() for _ in range(6)
+        ]
+        readers = [
+            NemotronShortcutWideResidualRead(_WR_CONFIG).cuda() for _ in range(2)
+        ]
+        norms = [RMSNorm(_WR_CONFIG.hidden_size, eps=1e-5).cuda() for _ in range(8)]
+    finally:
+        torch.set_default_dtype(default_dtype)
+    with torch.no_grad():
+        for module in connections + readers:
+            for logit in module.parameters():
+                logit.copy_(torch.randn_like(logit) * 2)
+            module.cache_coefficients(torch.bfloat16)
+        for norm in norms:
+            norm.weight.copy_(1 + 0.2 * torch.randn_like(norm.weight))
+    return connections, readers, norms
+
+
+def _forward_plan(connections, readers, norms):
+    """The boundaries of a [single-branch, MoE, MoE, single-branch] stack:
+    G0, G2, G1, G2a, G1, G1a, G1 (the last one the final readout)."""
+    c, r, n = connections, readers, norms
+    moe_reads = ((r[0], n[1]), (c[1], n[2]))
+    return [
+        (None, False, ((c[0], n[0]),)),
+        (c[0], False, moe_reads),
+        (c[1], False, ((c[2], n[3]),)),
+        (c[2], True, ((r[1], n[4]), (c[3], n[5]))),
+        (c[3], False, ((c[4], n[6]),)),
+        (c[4], True, ((c[5], n[7]),)),
+        (c[5], False, ((r[1], n[0]),)),
+    ]
+
+
+def _run_boundaries(plan, streams, updates, updates2, fused_group):
+    from sglang.srt.models.nemotron_shortcut import wide_residual_boundary
+
+    outputs = []
+    for step, (connection, moe, reads) in enumerate(plan):
+        streams, normed = wide_residual_boundary(
+            streams,
+            connection=connection,
+            update=None if connection is None else updates[step],
+            update2=updates2[step] if moe else None,
+            reads=reads,
+            fused_group=fused_group,
+        )
+        outputs += [streams, *normed]
+    return outputs
+
+
+@unittest.skipUnless(_supported(), "needs SM90")
+class TestFusedWideResidualBoundary(CustomTestCase):
+    def setUp(self):
+        from sglang.srt.runtime_context import publish, reset_context
+        from sglang.srt.server_args import ServerArgs
+
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy", tp_size=1), role="test")
+
+    def test_fused_boundaries_match_eager_bit_for_bit(self):
+        """Decode and prefill outputs must not change when the wide residual is
+        fused: every boundary kind gives the eager streams and normed branch inputs
+        bit for bit, eagerly, replayed from a CUDA graph, and on an idle DP rank."""
+        from sglang.srt.models.nemotron_shortcut import _fused_wide_residual_group
+
+        fused_group = _fused_wide_residual_group(_WR_CONFIG, torch.bfloat16)
+        self.assertIsNotNone(fused_group)
+        torch.manual_seed(0)
+        plan = _forward_plan(*_wide_residual_modules())
+        width = 3 * _WR_CONFIG.hidden_size
+
+        def inputs(tokens):
+            streams = torch.randn(tokens, width, device="cuda").bfloat16()
+            updates = torch.randn(len(plan), tokens, width // 3, device="cuda")
+            updates2 = torch.randn(len(plan), tokens, width // 3, device="cuda")
+            return streams, updates.bfloat16(), updates2.bfloat16()
+
+        def assert_bitwise(fused, eager, label):
+            self.assertEqual(len(fused), len(eager))
+            for index, (got, want) in enumerate(zip(fused, eager)):
+                self.assertEqual(got.shape, want.shape, f"{label} output {index}")
+                self.assertTrue(
+                    torch.equal(got.view(torch.int16), want.view(torch.int16)),
+                    f"{label} output {index}",
+                )
+
+        for tokens in (0, 1, 3, 64):
+            args = inputs(tokens)
+            assert_bitwise(
+                _run_boundaries(plan, *args, fused_group),
+                _run_boundaries(plan, *args, None),
+                f"T={tokens} eager",
+            )
+            if tokens == 0:
+                continue
+            static = inputs(tokens)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = _run_boundaries(plan, *static, fused_group)
+            for buffer, value in zip(static, inputs(tokens)):
+                buffer.copy_(value)
+            graph.replay()
+            assert_bitwise(
+                captured,
+                _run_boundaries(plan, *static, None),
+                f"T={tokens} graph",
+            )
 
 
 if __name__ == "__main__":

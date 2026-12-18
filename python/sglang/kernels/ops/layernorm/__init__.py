@@ -55,6 +55,14 @@ register_op(
     "layernorm.mhc_post_combine_norm_decode", KernelBackend.JIT, spec.CUDA_SM100_PLUS
 )
 
+# Gluon: Mistral 5 Flash wide-residual write + read(s) + RMSNorm(s), 3 x 5632 bf16.
+register_op(
+    "layernorm.wide_residual_group",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_ONLY,
+    module="mistral5_wide_residual",
+)
+
 register_op(
     "layernorm.mhc_post_combine_norm_sm103",
     KernelBackend.JIT,
